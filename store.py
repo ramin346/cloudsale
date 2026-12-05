@@ -69,13 +69,17 @@ def offers(db):
 
 
 def save_offer(db, offer, *, enable_provider=False):
+    save_offers(db, [offer], provider=offer["provider"] if enable_provider else None)
+
+
+def save_offers(db, offers, *, provider=None):
     with db:
-        db.execute("""
+        db.executemany("""
             INSERT INTO offers VALUES (?, ?, 1)
             ON CONFLICT(sku) DO UPDATE SET data=excluded.data, enabled=1
-        """, (offer["sku"], json.dumps(offer, ensure_ascii=False)))
-        if enable_provider:
-            db.execute("INSERT OR REPLACE INTO capacity VALUES (?,1)", (offer["provider"],))
+        """, [(offer["sku"], json.dumps(offer, ensure_ascii=False)) for offer in offers])
+        if provider:
+            db.execute("INSERT OR REPLACE INTO capacity VALUES (?,1)", (provider,))
 
 
 def order(db, order_id, customer=None):

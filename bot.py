@@ -445,6 +445,23 @@ async def customer_input(update, context, draft):
     ]))
 
 
+async def show_shop_quotes(message, state, page=0):
+    nonce = state["nonce"] = secrets.token_hex(8)
+    offers = state["quotes"]
+    offset = page * 8
+    rows = [[button(f"{'ساعتی' if offer.get('period') == 'hourly' else 'ماهانه'} · {money(offer)} · {offer['sku']}",
+                    f"checkout:{nonce}:{idx}")]
+            for idx, offer in enumerate(offers[offset:offset+8], offset)]
+    pages = []
+    if page:
+        pages.append(button("⬅️ قبلی", f"quotepage:{nonce}:{page - 1}"))
+    if offset + 8 < len(offers):
+        pages.append(button("بعدی ➡️", f"quotepage:{nonce}:{page + 1}"))
+    if pages:
+        rows.append(pages)
+    await message.reply_text("تعرفه را انتخاب و ثبت سفارش را تأیید کن.", reply_markup=keyboard(rows + [MENU]))
+
+
 async def tariff_picker(message, state, step, choices, page=0):
     state.update(step=step, choices=choices, nonce=secrets.token_hex(8))
     nonce = state["nonce"]
@@ -457,8 +474,11 @@ async def tariff_picker(message, state, step, choices, page=0):
         pages.append(button("بعدی ➡️", f"tf:{nonce}:page:{page + 1}"))
     if pages:
         rows.append(pages)
+    if step == "plan" and choices:
+        rows.insert(0, [button("📦 ثبت همهٔ پلن‌ها", f"tf:{nonce}:bulk:0")])
     prompt = {"provider": "دیتاسنتر را انتخاب کن.", "backend": "ارائه‌دهندهٔ NoctHost را انتخاب کن.",
-              "city": "موقعیت را انتخاب کن.", "plan": "پلن را انتخاب کن.", "period": "تعرفهٔ ماهانه یا ساعتی را انتخاب کن."}[step]
+              "city": "موقعیت را انتخاب کن.", "plan": "پلن را انتخاب کن.", "period": "تعرفهٔ ماهانه یا ساعتی را انتخاب کن.",
+              "bulk_period": "بازهٔ تعرفه‌ها برای همهٔ پلن‌های این موقعیت را انتخاب کن."}[step]
     await message.reply_text(prompt if choices else "گزینهٔ قابل ثبت پیدا نشد.",
                              reply_markup=keyboard(rows + [[button("↩️ شروع دوباره", "newplan"), button("⬅️ تنظیمات", "setup")]]))
 
@@ -472,6 +492,68 @@ async def tariff_preview(message, state, base):
         f"قیمت پایه: {offer['base_price']} {offer['currency']}\nقیمت فروش با ۲۰٪ افزایش: {money(offer)}",
         reply_markup=keyboard([[button("✅ ثبت و فعال‌سازی فروش", f"tf:{nonce}:save:0")],
                                [button("↩️ شروع دوباره", "newplan"), button("انصراف", "setup")]]),
+    )
+
+
+def tariff_offer(state, provider, plan, label, images, period):
+    options = [{"os": str(name)[:64], "form": tariff_catalog.form_for(provider, state["region"], plan, image)}
+               for image, name in images]
+    default = options[0]
+    form = {key: value for key, value in default["form"].items() if key not in {"image", "os_id", "osId"}}
+    identity = hashlib.sha256(json.dumps([provider, period, form], sort_keys=True).encode()).hexdigest()[:14]
+    return {"sku": f"{provider}-{identity}", "provider": provider, "city": state["city"][:64],
+            "label": str(label)[:64], **default, "period": period, "images": options,
+            "currency": pricing.LIVE_MONTHLY[provider]}
+
+
+async def tariff_base(provider, token, state, plan, offer):
+    period = offer["period"]
+    if provider == "nocthost":
+        return await pricing.monthly_cost(provider, offer["form"], token, period)
+    return tariff_catalog.selected_monthly_cost(provider, plan, state["region"], period)
+
+
+async def bulk_tariff_preview(message, state, provider, token, period):
+    periods = ("monthly", "hourly") if period == "both" else (period,)
+    semaphore = asyncio.Semaphore(5)
+
+    async def price_plan(plan, label):
+        async with semaphore:
+            try:
+                images = await tariff_catalog.images(provider, token, plan)
+                if not images:
+                    return []
+            except (*providers.ERRORS, KeyError, TypeError, ValueError):
+                return []
+            priced = []
+            for item in periods:
+                try:
+                    draft = tariff_offer(state, provider, plan, label, images, item)
+                    base = await tariff_base(provider, token, state, plan, draft)
+                    if base is not None:
+                        priced.append(pricing.apply_markup(validate_offer({**draft, "base_price": base}), base))
+                except (*providers.ERRORS, ArithmeticError, KeyError, TypeError, ValueError):
+                    continue
+            return priced
+
+    state["nonce"] = None
+    await message.reply_text("در حال دریافت قیمت‌ها و محاسبهٔ تعرفه‌ها…")
+    results = await asyncio.gather(*(price_plan(plan, label) for plan, label in state["bulk_plans"]))
+    offers = list({offer["sku"]: offer for group in results for offer in group}.values())
+    if not offers:
+        await message.reply_text("هیچ تعرفهٔ قابل‌قیمت‌گذاری برای این انتخاب پیدا نشد.",
+                                 reply_markup=keyboard([[button("↩️ ثبت تعرفه", "newplan")]]))
+        return
+    skipped = sum(len(periods) - len(group) for group in results)
+    nonce = secrets.token_hex(8)
+    state.update(step="bulk_confirm", bulk_offers=offers, nonce=nonce)
+    samples = "\n".join(f"{offer['label']} · {money(offer)}" for offer in offers[:4])
+    await message.reply_text(
+        f"{providers.NAMES[provider]} · {state['city']}\n{len(offers)} تعرفه با ۲۰٪ افزایش آمادهٔ ثبت است."
+        f"\n{skipped} مورد بدون قیمت معتبر یا سیستم‌عامل سازگار رد شد.\n{samples}"
+        "\nبا تأیید، تعرفه‌های منطبق قبلی به‌روزرسانی و فروش این دیتاسنتر فعال می‌شود.",
+        reply_markup=keyboard([[button("✅ ثبت همه و فعال‌سازی فروش", f"tf:{nonce}:save:0")],
+                               [button("انصراف", "setup")]]),
     )
 
 
@@ -500,19 +582,26 @@ async def tariff_button(update, context):
     index = int(raw)
     step = state["step"]
     if action == "save":
-        if step != "confirm":
+        if step not in {"confirm", "bulk_confirm"}:
             return
-        offer = state["offer"]
-        provider = offer["provider"]
+        offers = state["bulk_offers"] if step == "bulk_confirm" else [state["offer"]]
+        provider = offers[0]["provider"]
         if not store.credential(db, provider):
             await message.reply_text("اول اتصال دیتاسنتر را ثبت کن.")
             return
         context.user_data.pop("tariff")
-        store.save_offer(db, offer, enable_provider=True)
-        await message.reply_text(price_confirmation(offer) + "\nفروش این دیتاسنتر فعال شد.",
+        store.save_offers(db, offers, provider=provider)
+        text = f"✅ {len(offers)} تعرفه ثبت شد." if step == "bulk_confirm" else price_confirmation(offers[0])
+        await message.reply_text(text + "\nفروش این دیتاسنتر فعال شد.",
                                  reply_markup=keyboard([[button("ثبت تعرفهٔ دیگر", "newplan"), button("مدیریت فروش", "admin")]]))
         return
-    if step not in {"provider", "backend", "city", "plan", "period"}:
+    if action == "bulk" and step == "plan":
+        state["bulk_plans"] = state["choices"]
+        await tariff_picker(message, state, "bulk_period", [
+            ("both", "ماهانه و ساعتی"), ("monthly", "فقط ماهانه"), ("hourly", "فقط ساعتی"),
+        ])
+        return
+    if step not in {"provider", "backend", "city", "plan", "period", "bulk_period"}:
         return
     choices = state["choices"]
     if action == "page":
@@ -549,6 +638,8 @@ async def tariff_button(update, context):
             else:
                 plans = await tariff_catalog.plans(provider, token, value)
             await tariff_picker(message, state, "plan", plans)
+        elif step == "bulk_period":
+            await bulk_tariff_preview(message, state, provider, token, value)
         elif step == "plan":
             state.update(plan=value, plan_label=label)
             state["images"] = await tariff_catalog.images(provider, token, value)
@@ -557,20 +648,9 @@ async def tariff_button(update, context):
                 return
             await tariff_picker(message, state, "period", [("monthly", "ماهانه"), ("hourly", "ساعتی")])
         else:
-            options = [{"os": str(name)[:64], "form": tariff_catalog.form_for(provider, state["region"], state["plan"], image)}
-                       for image, name in state["images"]]
-            default = options[0]
-            form = default["form"]
-            image_fields = {"image", "os_id", "osId"}
-            identity = hashlib.sha256(json.dumps(
-                [provider, value, {key: item for key, item in form.items() if key not in image_fields}], sort_keys=True,
-            ).encode()).hexdigest()[:14]
-            state["offer"] = {"sku": f"{provider}-{identity}", "provider": provider, "city": state["city"][:64],
-                              "label": state["plan_label"][:64], **default, "period": value, "images": options,
-                              "currency": pricing.LIVE_MONTHLY[provider]}
+            state["offer"] = tariff_offer(state, provider, state["plan"], state["plan_label"], state["images"], value)
             try:
-                base = (await pricing.monthly_cost(provider, form, token, value) if provider == "nocthost"
-                        else tariff_catalog.selected_monthly_cost(provider, state["plan"], state["region"], value))
+                base = await tariff_base(provider, token, state, state["plan"], state["offer"])
                 if base is None:
                     raise ValueError("Price unavailable")
                 await tariff_preview(message, state, base)
@@ -651,12 +731,14 @@ async def callbacks(update, context):
                               offer for offer in offers if not offer.get("images")]
             await shop_picker(msg, state, offers, "plan" if step == "city" else "os")
             return
-        nonce = secrets.token_hex(8)
-        state.update(nonce=nonce, quotes=offers)
-        await msg.reply_text("تعرفه را انتخاب و ثبت سفارش را تأیید کن.", reply_markup=keyboard([
-            *[[button(f"{'ساعتی' if offer.get('period') == 'hourly' else 'ماهانه'} · {money(offer)} · {offer['sku']}", f"checkout:{nonce}:{idx}")]
-              for idx, offer in enumerate(offers[:8])], MENU,
-        ]))
+        state["quotes"] = offers
+        await show_shop_quotes(msg, state)
+    elif action == "quotepage":
+        state = context.user_data.get("catalog", {})
+        nonce, raw = parts
+        page = int(raw)
+        if nonce == state.get("nonce") and page * 8 < len(state.get("quotes", [])):
+            await show_shop_quotes(msg, state, page)
     elif action in {"checkout", "buyhours"}:
         state = context.user_data.get("catalog", {})
         nonce, index = parts[0], int(parts[1])
@@ -1009,10 +1091,10 @@ def main():
     }
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler(("plan", "plans", "unplan", "cost", "attach", "update"), admin_text))
-    app.add_handler(CallbackQueryHandler(tariff_button, pattern=r"^(?:newplan|tf:[a-f0-9]{16}:(?:pick|page|save):[0-9]{1,8})$"))
+    app.add_handler(CallbackQueryHandler(tariff_button, pattern=r"^(?:newplan|tf:[a-f0-9]{16}:(?:pick|page|save|bulk):[0-9]{1,8})$"))
     app.add_handler(CallbackQueryHandler(callbacks, pattern=(
         r"^(?:home|buy|admin|setup|paytext|wallet|profile|support|finduser|updatebot|(?:provider|toggle|apikey):[a-z]+|(?:order|receipt|login|inspect|approve|reject|customer|messageuser|credit|debit|walletpay):[0-9]{1,18}"
-        r"|buyhours:[a-f0-9]{16}:[0-9]{1,9}:(?:6|12|24|48|72|168)|walletpayok:[0-9]{1,18}:[a-f0-9]{16}|customerconfirm:[a-f0-9]{16}|(?:orders|servers|queue|users):[0-9]{1,9}|(?:pick|pickpage|checkout):[a-f0-9]{8,16}:[0-9]{1,9}"
+        r"|buyhours:[a-f0-9]{16}:[0-9]{1,9}:(?:6|12|24|48|72|168)|walletpayok:[0-9]{1,18}:[a-f0-9]{16}|customerconfirm:[a-f0-9]{16}|(?:orders|servers|queue|users):[0-9]{1,9}|(?:pick|pickpage|checkout|quotepage):[a-f0-9]{8,16}:[0-9]{1,9}"
         r"|power:[0-9]{1,18}:(?:start|stop|reboot)|runpower:[0-9]{1,18}:(?:start|stop|reboot):[a-f0-9]{16})$"
     )))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, receipt))
