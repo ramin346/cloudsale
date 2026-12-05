@@ -7,6 +7,15 @@ import tempfile
 from cryptography.fernet import Fernet
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS customers (
+    id INTEGER PRIMARY KEY, name TEXT NOT NULL, username TEXT, seen_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS wallet_entries (
+    id INTEGER PRIMARY KEY, customer INTEGER NOT NULL, currency TEXT NOT NULL,
+    amount INTEGER NOT NULL, actor INTEGER NOT NULL, order_id INTEGER UNIQUE,
+    created_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s','now') AS INTEGER))
+);
+CREATE INDEX IF NOT EXISTS wallet_customer ON wallet_entries(customer, currency);
 CREATE TABLE IF NOT EXISTS shop_settings (
     name TEXT PRIMARY KEY, value TEXT NOT NULL
 );
@@ -41,6 +50,7 @@ def open_db(path):
     db.executescript(SCHEMA)
     # A previous process may have issued a purchase before recording its result.
     with db:
+        db.execute("INSERT OR IGNORE INTO customers SELECT DISTINCT customer, '', NULL, 0 FROM orders")
         db.execute("UPDATE orders SET status='review', notified=0 WHERE status='creating'")
     return db
 
@@ -104,3 +114,38 @@ def save_credential(db, cipher, provider, value):
     with db:
         db.execute("INSERT OR REPLACE INTO provider_credentials VALUES (?, ?)",
                    (provider, cipher.encrypt(value.encode())))
+
+
+
+def remember_customer(db, user, now):
+    with db:
+        db.execute("""
+            INSERT INTO customers VALUES (?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET name=excluded.name, username=excluded.username, seen_at=excluded.seen_at
+        """, (user.id, user.full_name, user.username, now))
+
+
+def wallet_balance(db, customer, currency):
+    return db.execute(
+        "SELECT COALESCE(SUM(amount),0) FROM wallet_entries WHERE customer=? AND currency=?",
+        (customer, currency),
+    ).fetchone()[0]
+
+
+def wallet_move(db, customer, currency, amount, actor, order_id=None):
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        if order_id is not None:
+            row = order(db, order_id, customer)
+            if not row or row["status"] != "payment":
+                return "closed"
+        balance = wallet_balance(db, customer, currency)
+        if not 0 <= balance + amount <= 100_000_000_000_000:
+            return "balance"
+        db.execute(
+            "INSERT INTO wallet_entries(customer,currency,amount,actor,order_id) VALUES (?,?,?,?,?)",
+            (customer, currency, amount, actor, order_id),
+        )
+        if order_id is not None:
+            db.execute("UPDATE orders SET status='queued', next_at=0 WHERE id=?", (order_id,))
+    return "ok"

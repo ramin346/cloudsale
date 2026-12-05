@@ -19,8 +19,9 @@ async def git(*args):
 
 
 def progress(percent, stage):
-    filled = percent // 10
-    return f"🔄 آپدیت CloudDock · {percent}٪\n{'█' * filled}{'░' * (10 - filled)}\n{stage}"
+    width = 20
+    filled = percent * width // 100
+    return f"🔄 آپدیت CloudDock\n{'█' * filled}{'░' * (width - filled)} {percent}٪\n{stage}"
 
 
 async def update(message, context, db):

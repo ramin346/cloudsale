@@ -70,7 +70,8 @@ def order_text(row):
 
 async def home(message, admin):
     rows = [[button("☁️ خرید سرور", "buy"), button("📋 سفارش‌ها", "orders:0")],
-            [button("🖥 سرورهای من", "servers:0")]]
+            [button("🖥 سرویس‌های من", "servers:0"), button("💳 کیف پول", "wallet")],
+            [button("👤 پروفایل", "profile"), button("💬 پشتیبانی", "support")]]
     if admin:
         rows.append([button("⚙️ مدیریت فروش", "admin")])
     await message.reply_text(NAME, reply_markup=keyboard(rows))
@@ -78,6 +79,7 @@ async def home(message, admin):
 
 async def start(update, context):
     if private(update):
+        store.remember_customer(settings(context)["db"], update.effective_user, int(time.time()))
         context.user_data.clear()
         await home(update.message, update.effective_user.id == settings(context)["admin"])
 
@@ -215,8 +217,10 @@ async def show_order(message, row, admin, payment):
         if row["status"] == "submitted":
             buttons.append([button("✅ تأیید و ساخت", f"approve:{oid}"), button("❌ رد پرداخت", f"reject:{oid}")])
     elif row["status"] == "payment":
-        text += f"\n\n{payment}\nبعد از پرداخت، شماره پیگیری تراکنش را ثبت کن."
-        buttons.append([button("ثبت شماره پیگیری", f"receipt:{oid}")])
+        if payment:
+            text += f"\n\n{payment}\nبعد از پرداخت، شماره پیگیری تراکنش را ثبت کن."
+            buttons.append([button("ثبت شماره پیگیری", f"receipt:{oid}")])
+        buttons.append([button("پرداخت از کیف پول", f"walletpay:{oid}")])
     elif row["status"] == "ready":
         text += f"\nIP: {row['address']}"
         buttons.append([button("🔑 اطلاعات ورود", f"login:{oid}")])
@@ -242,6 +246,144 @@ async def shop_picker(message, state, offers, step, page=0):
                              reply_markup=keyboard(rows + [MENU]))
 
 
+def wallet_text(db, customer):
+    balances = db.execute("""
+        SELECT currency, SUM(amount) FROM wallet_entries
+        WHERE customer=? GROUP BY currency ORDER BY currency
+    """, (customer,)).fetchall()
+    return "\n".join(f"{Decimal(total) / 100:,.2f} {currency}" for currency, total in balances) or "موجودی: صفر"
+
+
+async def customer_menu(message, context, action, parts, user):
+    shop = settings(context)
+    db = shop["db"]
+    if action == "wallet":
+        context.user_data.pop("customer_input", None)
+        await message.reply_text("💳 کیف پول\n" + wallet_text(db, user), reply_markup=keyboard([
+            [button("درخواست شارژ از پشتیبانی", "support")], MENU,
+        ]))
+    elif action == "profile":
+        row = db.execute("SELECT * FROM customers WHERE id=?", (user,)).fetchone()
+        count = db.execute("SELECT COUNT(*) FROM orders WHERE customer=?", (user,)).fetchone()[0]
+        await message.reply_text(
+            f"👤 پروفایل\nنام: {row['name']}\nنام کاربری: {('@' + row['username']) if row['username'] else '—'}"
+            f"\nآیدی عددی: {user}\nتعداد سفارش‌ها: {count}",
+            reply_markup=keyboard([MENU]),
+        )
+    elif action == "support":
+        context.user_data.clear()
+        context.user_data["customer_input"] = ("support", None)
+        await message.reply_text("پیام پشتیبانی یا درخواست شارژ را بفرست. رمز و اطلاعات کارت را وارد نکن.",
+                                 reply_markup=keyboard([MENU]))
+    elif action == "users":
+        page = int(parts[0])
+        rows = db.execute("SELECT * FROM customers ORDER BY seen_at DESC, id LIMIT 9 OFFSET ?", (page * 8,)).fetchall()
+        buttons = [[button(f"{row['id']} · {row['name'] or 'کاربر'}", f"customer:{row['id']}")] for row in rows[:8]]
+        change_page = []
+        if page:
+            change_page.append(button("⬅️ قبلی", f"users:{page - 1}"))
+        if len(rows) > 8:
+            change_page.append(button("بعدی ➡️", f"users:{page + 1}"))
+        if change_page:
+            buttons.append(change_page)
+        await message.reply_text("👥 کاربران", reply_markup=keyboard(buttons + [
+            [button("✉️ ارسال با آیدی عددی", "finduser")], [button("⬅️ مدیریت فروش", "admin")], MENU,
+        ]))
+    elif action == "finduser":
+        context.user_data.clear()
+        context.user_data["customer_input"] = ("finduser", None)
+        await message.reply_text("آیدی عددی کاربر را بفرست.", reply_markup=keyboard([MENU]))
+    elif action == "customer":
+        await show_customer(message, db, int(parts[0]))
+    elif action in {"messageuser", "credit", "debit"}:
+        target = int(parts[0])
+        if not db.execute("SELECT 1 FROM customers WHERE id=?", (target,)).fetchone():
+            await message.reply_text("این کاربر در ربات ثبت نشده.")
+            return
+        context.user_data.clear()
+        context.user_data["customer_input"] = (action, target)
+        prompt = "متن پیام را بفرست." if action == "messageuser" else "ارز و مبلغ مثبت را بفرست. مثال USD 10.50"
+        await message.reply_text(prompt, reply_markup=keyboard([MENU]))
+    elif action == "customerconfirm":
+        pending = context.user_data.get("customer_confirm")
+        if not pending or pending[0] != parts[0]:
+            return
+        _, operation, target, payload = context.user_data.pop("customer_confirm")
+        if operation == "messageuser":
+            sent = await best_effort(context.bot, target, f"✉️ پیام پشتیبانی CloudDock\n\n{payload}")
+            await message.reply_text("✅ پیام ارسال شد." if sent else "ارسال پیام ممکن نشد. ممکن است کاربر ربات را مسدود کرده باشد.")
+        else:
+            currency, amount = payload
+            result = store.wallet_move(db, target, currency, amount, user)
+            if result != "ok":
+                await message.reply_text("موجودی کافی نیست یا مبلغ از سقف موجودی بیشتر است.")
+                return
+            await message.reply_text("✅ موجودی تغییر کرد.\n" + wallet_text(db, target))
+            await best_effort(context.bot, target, f"موجودی کیف پول تغییر کرد.\n{wallet_text(db, target)}")
+
+
+async def show_customer(message, db, target):
+    row = db.execute("SELECT * FROM customers WHERE id=?", (target,)).fetchone()
+    if not row:
+        await message.reply_text("این آیدی در فهرست کاربران پیدا نشد.")
+        return
+    await message.reply_text(f"{row['name'] or 'کاربر'} · {target}\n{wallet_text(db, target)}",
+                             reply_markup=keyboard([
+        [button("✉️ ارسال پیام", f"messageuser:{target}")],
+        [button("➕ افزایش موجودی", f"credit:{target}"), button("➖ کاهش موجودی", f"debit:{target}")],
+        [button("⬅️ کاربران", "users:0")], MENU,
+    ]))
+
+
+async def customer_input(update, context, draft):
+    shop = settings(context)
+    message = update.message
+    value = message.text.strip()
+    action, target = draft
+    if not value:
+        return
+    if action == "support":
+        if len(value) > 2500:
+            await message.reply_text("پیام پشتیبانی را در حداکثر ۲۵۰۰ کاراکتر بفرست.")
+            return
+        user = update.effective_user.id
+        sent = await best_effort(context.bot, shop["admin"], f"💬 پشتیبانی · کاربر {user}\n\n{value}",
+                                 reply_markup=keyboard([[button("✉️ پاسخ", f"messageuser:{user}")]]))
+        if sent:
+            context.user_data.pop("customer_input", None)
+        await message.reply_text("✅ پیام به پشتیبانی رسید." if sent else "پیام ارسال نشد. دوباره تلاش کن.")
+        return
+    if not owner(update, context):
+        return
+    if action == "finduser":
+        if not re.fullmatch(r"[1-9][0-9]{0,17}", value):
+            await message.reply_text("آیدی عددی معتبر بفرست.")
+            return
+        context.user_data.pop("customer_input", None)
+        await show_customer(message, shop["db"], int(value))
+        return
+    if action == "messageuser":
+        if len(value) > 2500:
+            await message.reply_text("پیام را در حداکثر ۲۵۰۰ کاراکتر بفرست.")
+            return
+        payload = value
+        preview = value
+    else:
+        match = re.fullmatch(r"([A-Z]{3})\s+([0-9]{1,10}(?:\.[0-9]{1,2})?)", value.upper())
+        if not match or Decimal(match[2]) <= 0:
+            await message.reply_text("ارز و مبلغ مثبت را مثل USD 10.50 بفرست.")
+            return
+        amount = int(Decimal(match[2]) * 100) * (-1 if action == "debit" else 1)
+        payload = (match[1], amount)
+        preview = f"{Decimal(amount) / 100:+,.2f} {match[1]}"
+    nonce = secrets.token_hex(8)
+    context.user_data.pop("customer_input", None)
+    context.user_data["customer_confirm"] = (nonce, action, target, payload)
+    await message.reply_text(f"کاربر {target}\n{preview}\nتأیید می‌کنی؟", reply_markup=keyboard([
+        [button("✅ تأیید", f"customerconfirm:{nonce}"), button("انصراف", "users:0")],
+    ]))
+
+
 async def callbacks(update, context):
     query = update.callback_query
     await query.answer()
@@ -251,8 +393,19 @@ async def callbacks(update, context):
     db, admin, user = shop["db"], shop["admin"], update.effective_user.id
     msg = query.message
     action, *parts = query.data.split(":")
-    if action in {"admin", "toggle", "queue", "inspect", "approve", "reject", "setup", "apikey", "paytext", "newplan"} and user != admin:
+    admin_actions = {"admin", "toggle", "queue", "inspect", "approve", "reject", "setup", "apikey", "paytext",
+                     "newplan", "users", "finduser", "customer", "messageuser", "credit", "debit",
+                     "customerconfirm", "updatebot"}
+    if action in admin_actions and user != admin:
         return
+    store.remember_customer(db, update.effective_user, int(time.time()))
+    if action != "walletpayok":
+        context.user_data.pop("wallet_payment", None)
+    if action != "customerconfirm":
+        context.user_data.pop("customer_confirm", None)
+    if action not in {"receipt", "apikey", "paytext", "newplan", "support", "finduser", "messageuser", "credit", "debit"}:
+        for key in ("receipt", "setup_input", "customer_input"):
+            context.user_data.pop(key, None)
     if action == "home":
         context.user_data.clear()
         await home(msg, user == admin)
@@ -307,9 +460,6 @@ async def callbacks(update, context):
                 or offer not in store.offers(db)):
             await msg.reply_text("ظرفیت یا تعرفه تغییر کرده. دوباره از منوی خرید وارد شو.")
             return
-        if not store.setting(db, "payment"):
-            await msg.reply_text("روش پرداخت هنوز آماده نیست.")
-            return
         state.pop("nonce")
         with db:
             cursor = db.execute("INSERT INTO orders(customer,offer) VALUES (?,?)",
@@ -348,6 +498,10 @@ async def callbacks(update, context):
                 "form": {"location": "hel1", "server_type": "cx23", "image": "ubuntu-24.04"},
             })
         await msg.reply_text(text, reply_markup=keyboard([[button("⬅️ تنظیمات فروشگاه", "setup")]]))
+    elif action in {"wallet", "profile", "support", "users", "finduser", "customer", "messageuser", "credit", "debit", "customerconfirm"}:
+        await customer_menu(msg, context, action, parts, user)
+    elif action == "updatebot":
+        await updater.update(msg, context, db)
     elif action in {"admin", "toggle"}:
         if action == "toggle" and parts[0] in providers.NAMES:
             with db:
@@ -359,7 +513,8 @@ async def callbacks(update, context):
                         f"{'' if store.credential(db, key) else ' · بدون اتصال'}", f"toggle:{key}")]
                 for key, name in providers.NAMES.items()]
         await msg.reply_text("مدیریت ظرفیت دیتاسنترها\nتعرفه‌ها: /plans", reply_markup=keyboard(
-            rows + [[button("⚙️ تنظیمات فروشگاه", "setup"), button("📋 سفارش‌های فعال", "queue:0")], MENU],
+            rows + [[button("⚙️ تنظیمات فروشگاه", "setup"), button("📋 سفارش‌های فعال", "queue:0")],
+                    [button("👥 کاربران", "users:0"), button("🔄 آپدیت ربات", "updatebot")], MENU],
         ))
     else:
         await order_action(query, context, action, parts, user)
@@ -377,7 +532,27 @@ async def order_action(query, context, action, parts, user):
         return
     if action in {"order", "inspect"}:
         await show_order(msg, row, admin_action, store.setting(db, "payment"))
-    elif action == "receipt" and row["status"] == "payment":
+    elif action == "walletpay" and row["status"] == "payment":
+        offer = json.loads(row["offer"])
+        nonce = secrets.token_hex(8)
+        context.user_data["wallet_payment"] = (oid, nonce)
+        await msg.reply_text(f"مبلغ {money(offer)} از کیف پول برای سفارش #{oid} پرداخت شود؟",
+                             reply_markup=keyboard([[button("✅ تأیید پرداخت", f"walletpayok:{oid}:{nonce}"),
+                                                    button("انصراف", f"order:{oid}")]]))
+    elif action == "walletpayok":
+        if context.user_data.get("wallet_payment") != (oid, parts[1]):
+            await msg.reply_text("درخواست پرداخت منقضی شده. دوباره سفارش را باز کن.")
+            return
+        context.user_data.pop("wallet_payment")
+        offer = json.loads(row["offer"])
+        result = store.wallet_move(db, user, offer["currency"], -int(Decimal(offer["price"]) * 100), user, oid)
+        if result == "ok":
+            await msg.reply_text(f"✅ سفارش #{oid} از کیف پول پرداخت شد و در صف ساخت قرار گرفت.")
+            await best_effort(context.bot, shop["admin"], f"سفارش #{oid} از کیف پول پرداخت شد. مشتری {user}")
+        else:
+            await msg.reply_text("موجودی این ارز کافی نیست." if result == "balance" else "این سفارش قبلاً بررسی شده.")
+    elif action == "receipt" and row["status"] == "payment" and store.setting(db, "payment"):
+        context.user_data.clear()
         context.user_data["receipt"] = oid
         await msg.reply_text("شماره پیگیری تراکنش را بفرست. اطلاعات کارت یا رمز را وارد نکن.")
     elif action in {"approve", "reject"}:
@@ -457,6 +632,9 @@ async def setup_input(update, context, draft):
 
 
 async def receipt(update, context):
+    if private(update) and (customer_draft := context.user_data.get("customer_input")):
+        await customer_input(update, context, customer_draft)
+        return
     draft = context.user_data.get("setup_input")
     if draft and owner(update, context):
         await setup_input(update, context, draft)
@@ -588,8 +766,8 @@ def main():
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler(("plan", "plans", "unplan", "attach", "update"), admin_text))
     app.add_handler(CallbackQueryHandler(callbacks, pattern=(
-        r"^(?:home|buy|admin|setup|paytext|newplan|(?:provider|toggle|apikey):[a-z]+|(?:order|receipt|login|inspect|approve|reject):[0-9]{1,18}"
-        r"|(?:orders|servers|queue):[0-9]{1,9}|(?:pick|pickpage|checkout):[a-f0-9]{8,16}:[0-9]{1,9}"
+        r"^(?:home|buy|admin|setup|paytext|newplan|wallet|profile|support|finduser|updatebot|(?:provider|toggle|apikey):[a-z]+|(?:order|receipt|login|inspect|approve|reject|customer|messageuser|credit|debit|walletpay):[0-9]{1,18}"
+        r"|walletpayok:[0-9]{1,18}:[a-f0-9]{16}|customerconfirm:[a-f0-9]{16}|(?:orders|servers|queue|users):[0-9]{1,9}|(?:pick|pickpage|checkout):[a-f0-9]{8,16}:[0-9]{1,9}"
         r"|power:[0-9]{1,18}:(?:start|stop|reboot)|runpower:[0-9]{1,18}:(?:start|stop|reboot):[a-f0-9]{16})$"
     )))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, receipt))
