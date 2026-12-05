@@ -295,6 +295,10 @@ def shop_plan_key(offer):
     return json.dumps([offer["provider"], offer.get("region_id"), offer.get("project_id"), form], sort_keys=True)
 
 
+def shop_price_sort_key(offer):
+    return (offer.get("period", "monthly") == "hourly", offer["currency"], Decimal(offer["price"]))
+
+
 def shop_plan_caption(name, offers):
     rates = []
     for period, suffix in (("hourly", "ساعت"), ("monthly", "ماه")):
@@ -322,7 +326,10 @@ async def shop_picker(message, state, offers, step, page=0):
         groups = {}
         for offer in offers:
             groups.setdefault(shop_plan_key(offer), []).append(offer)
-        groups = sorted(groups.values(), key=lambda group: group[0]["label"].casefold())
+        groups = sorted(
+            groups.values(),
+            key=lambda group: (min(map(shop_price_sort_key, group)), group[0]["label"].casefold()),
+        )
         choices = [(group[0]["label"], group) for group in groups]
     else:
         groups = {}
@@ -781,7 +788,7 @@ async def callbacks(update, context):
                               offer for offer in offers if not offer.get("images")]
             await shop_picker(msg, state, offers, "plan" if step == "city" else "os")
             return
-        state["quotes"] = offers
+        state["quotes"] = sorted(offers, key=shop_price_sort_key)
         state.pop("step", None)
         await show_shop_quotes(msg, state)
     elif action == "quotepage":
