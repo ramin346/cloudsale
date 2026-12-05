@@ -24,7 +24,7 @@ def progress(percent, stage):
 
 
 async def update(message, context, db):
-    if os.getenv("CLOUDDOCK_ENABLE_UPDATE") != "1":
+    if os.getenv("CLOUDDOCK_ENABLE_UPDATE", "1") != "1":
         await message.reply_text("آپدیت در تنظیمات سرویس فعال نشده.")
         return
     msg = await message.reply_text(progress(0, "در حال بررسی مخزن"))

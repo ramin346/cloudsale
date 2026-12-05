@@ -15,7 +15,6 @@ sudo -u clouddock git clone https://github.com/ramin346/cloudsale.git /opt/cloud
 cd /opt/clouddock
 sudo -u clouddock python3 -m venv .venv
 sudo -u clouddock .venv/bin/python -m pip install -r requirements.txt
-sudo -u clouddock .venv/bin/python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'
 sudo install -m 600 .env.example /etc/clouddock.env
 sudoedit /etc/clouddock.env
 sudo install -m 644 clouddock.service /etc/systemd/system/clouddock.service
@@ -23,16 +22,16 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now clouddock
 ```
 
-- `CLOUDDOCK_BOT_TOKEN` توکن ربات فروش و `CLOUDDOCK_ADMIN_ID` آیدی عددی مدیر اصلی است. مدیر یک‌بار در چت خصوصی ربات `/start` می‌زند تا اعلان سفارش‌ها را دریافت کند.
-- `CLOUDDOCK_DATA_KEY` کلید Fernet تولیدشده است و برای خواندن اطلاعات ورود رمزگذاری‌شده لازم است. از کلید و دیتابیس به‌صورت امن بکاپ بگیر.
-- `CLOUDDOCK_ACCOUNT_TAG` شناسهٔ ثابت این فروشگاه است. برای چند فروشگاه روی یک حساب ابری، شناسهٔ متفاوت بگذار.
-- `CLOUDDOCK_PAYMENT` متن دستور پرداخت خودت است. مبلغ هر سفارش از تعرفه‌اش نمایش داده می‌شود. شماره پیگیری صرفاً مرجع بررسی است و مدیر باید دریافت مبلغ را مستقلاً تأیید کند.
-- کلید ارائه‌دهنده‌ها را در فایل محیط سرویس بگذار. کاماترا آرایهٔ JSON شامل Access Key و Secret Key می‌گیرد. AWS آرایهٔ دو عضوی یا دارای Session Token در عضو سوم می‌گیرد. AWS به مجوزهای EC2 برای ساخت، خواندن، مدیریت توان، وارد کردن و حذف Key Pair نیاز دارد. NoctHost برای ساخت و عملیات توان به دسترسی deploy و برای مشاهده به read نیاز دارد.
-- `/update` برای مدیر اصلی فعال است اگر `CLOUDDOCK_ENABLE_UPDATE=1` باشد. با Git fast-forward آپدیت می‌کند و بعد از اجرای نسخهٔ جدید به ۱۰۰٪ می‌رسد. سرویس systemd نسخهٔ جدید را راه‌اندازی می‌کند.
+در فایل `/etc/clouddock.env` فقط `CLOUDDOCK_BOT_TOKEN` و `CLOUDDOCK_ADMIN_ID` را وارد کن. مدیر یک‌بار در چت خصوصی ربات `/start` می‌زند و از **مدیریت فروش ← تنظیمات فروشگاه** کلید دیتاسنتر، متن پرداخت و تعرفه را ثبت می‌کند. پس از ثبت تعرفه، ظرفیت دیتاسنتر را از **مدیریت فروش** روشن کن.
+
+- کلید کاماترا در دو خط Access Key و Secret Key است. برای AWS همین دو مقدار و در صورت موقت‌بودن کلید، Session Token در خط سوم لازم است. AWS به مجوزهای EC2 برای ساخت، خواندن، مدیریت توان، وارد کردن و حذف Key Pair نیاز دارد. NoctHost برای ساخت و عملیات توان به دسترسی deploy و برای مشاهده به read نیاز دارد.
+- ربات کلید رمزگذاری را برای نصب جدید خودش می‌سازد و در فایل `/var/lib/clouddock/data.key` نگه می‌دارد. فایل کلید و دیتابیس را با هم به‌صورت امن بکاپ بگیر. در نصب قدیمی، یک‌بار با تنظیمات قبلی آپدیت کن تا کلید و اتصال‌های قبلی منتقل شوند. بعد از شروع موفق نسخهٔ جدید می‌توانی مقدارهای قدیمی را از فایل محیط حذف کنی.
+- متن پرداخت در تلگرام تنظیم می‌شود. مشتری شمارهٔ پیگیری را می‌فرستد و مدیر باید دریافت مبلغ را مستقلاً تأیید کند.
+- دستور `/update` برای مدیر اصلی فعال است. نسخه را با Git fast-forward می‌گیرد و بعد از اجرای نسخهٔ جدید، پیشرفت به ۱۰۰٪ می‌رسد.
 
 ## تعرفه‌ها
 
-مدیر در چت خصوصی، هر ترکیب قابل فروش را با `/plan` و JSON یک‌خطی ثبت می‌کند. نمونه:
+هر ترکیب قابل فروش از دکمهٔ **ثبت یا تغییر تعرفه**، یا با دستور `/plan` و JSON یک‌خطی در چت خصوصی مدیر ثبت می‌شود. نمونه:
 
 ```text
 /plan {"sku":"hel-small-u24","provider":"hetzner","city":"Helsinki","label":"2 vCPU / 4 GB","os":"Ubuntu 24.04","price":"10.00","currency":"USD","form":{"location":"hel1","server_type":"cx23","image":"ubuntu-24.04"}}

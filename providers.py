@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import os
 import re
 import secrets
 
@@ -27,17 +26,38 @@ ERRORS = (aws_ec2.APIError, cherry.APIError, doprax.APIError, hetzner.APIError,
           kamatera.APIError, linode.APIError, nocthost.APIError, vultr.APIError)
 
 
-def configured(provider):
-    return bool(os.getenv("CLOUDDOCK_" + provider.upper()))
+def parse_credential(provider, text):
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    allowed_counts = {"aws": (2, 3), "kamatera": (2,)}.get(provider, (1,))
+    if len(lines) not in allowed_counts or any(not re.fullmatch(r"[!-~]{8,4096}", line) for line in lines):
+        raise ValueError("Invalid credential format")
+    return json.dumps(lines) if provider in {"aws", "kamatera"} else lines[0]
 
 
-async def credentials(provider):
-    value = os.environ["CLOUDDOCK_" + provider.upper()]
+async def credentials(provider, value):
     if provider == "aws":
         return json.loads(value)
     if provider == "kamatera":
         return await kamatera.authenticate(*json.loads(value))
     return value
+
+
+async def check_credential(provider, value):
+    token = await credentials(provider, value)
+    if provider == "aws":
+        await asyncio.to_thread(aws_ec2.call, token, "us-east-1", aws_ec2.regions)
+    elif provider == "kamatera":
+        await kamatera.list_servers(token)
+    elif provider == "nocthost":
+        await nocthost.request(token, "GET", "/servers", params={"limit": 1})
+    elif provider == "doprax":
+        await doprax.balance(token)
+    else:
+        api, path = {
+            "hetzner": (hetzner.request, "/servers"), "vultr": (vultr.request, "/instances"),
+            "linode": (linode.request, "/linode/instances"), "cherry": (cherry.request, "/teams"),
+        }[provider]
+        await api("GET", path, token)
 
 
 def new_login(provider, offer):
@@ -68,8 +88,8 @@ def aws_create(ec2, form, request_id, public_key):
             pass
 
 
-async def provision(provider, offer, order_id, login, account_tag):
-    token = await credentials(provider)
+async def provision(provider, offer, order_id, login, account_tag, credential):
+    token = await credentials(provider, credential)
     form = dict(offer["form"])
     name = f"cd-{account_tag}-{order_id}"
     request_id = name
@@ -101,8 +121,8 @@ async def provision(provider, offer, order_id, login, account_tag):
     return str(row["id"])
 
 
-async def inspect(provider, offer, remote_id, login):
-    token = await credentials(provider)
+async def inspect(provider, offer, remote_id, login, credential):
+    token = await credentials(provider, credential)
     server_id = remote_id
     if provider == "aws":
         row = await asyncio.to_thread(aws_ec2.call, token, offer["region_id"], aws_ec2.details, remote_id)
@@ -167,8 +187,8 @@ async def inspect(provider, offer, remote_id, login):
     return server_id, address
 
 
-async def power(provider, offer, server_id, action, request_id):
-    token = await credentials(provider)
+async def power(provider, offer, server_id, action, request_id, credential):
+    token = await credentials(provider, credential)
     if provider == "aws":
         await asyncio.to_thread(aws_ec2.call, token, offer["region_id"], aws_ec2.change, server_id, action)
     elif provider == "nocthost":
