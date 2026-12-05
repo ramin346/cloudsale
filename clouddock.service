@@ -1,0 +1,23 @@
+[Unit]
+Description=CloudDock Telegram VPS storefront
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=clouddock
+WorkingDirectory=/opt/clouddock
+EnvironmentFile=/etc/clouddock.env
+StateDirectory=clouddock
+StateDirectoryMode=0700
+Environment=CLOUDDOCK_DATA=/var/lib/clouddock
+ExecStartPre=/opt/clouddock/.venv/bin/python -m pip install --disable-pip-version-check -r requirements.txt
+ExecStart=/opt/clouddock/.venv/bin/python bot.py
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

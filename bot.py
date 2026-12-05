@@ -1,0 +1,504 @@
+"""CloudDock Telegram storefront."""
+
+import asyncio
+from decimal import Decimal
+from io import BytesIO
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import secrets
+import sqlite3
+import time
+
+from cryptography.fernet import Fernet
+from telegram import CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.error import TelegramError
+from telegram.ext import Application, CallbackQueryHandler, CommandHandler, MessageHandler, filters
+
+import providers
+import store
+import updater
+
+NAME = "CloudDock | کلادداک"
+STATUSES = {
+    "payment": "در انتظار پرداخت", "submitted": "در انتظار تأیید پرداخت", "rejected": "پرداخت رد شد",
+    "queued": "در صف ساخت", "creating": "در حال ارسال درخواست ساخت", "provisioning": "در حال آماده‌سازی",
+    "ready": "آماده", "review": "در انتظار بررسی مدیر",
+}
+POWER = {"start": "روشن‌کردن", "stop": "خاموش‌کردن", "reboot": "راه‌اندازی مجدد"}
+log = logging.getLogger(__name__)
+
+
+def button(label, action):
+    return InlineKeyboardButton(str(label)[:64], callback_data=action)
+
+
+def keyboard(rows):
+    return InlineKeyboardMarkup(rows)
+
+
+MENU = [button("🏠 منوی اصلی", "home")]
+
+
+def private(update):
+    return update.effective_chat.type == "private"
+
+
+def settings(context):
+    return context.bot_data["shop"]
+
+
+def money(offer):
+    return f"{Decimal(offer['price']):,.2f} {offer['currency']}"
+
+
+def order_text(row):
+    offer = json.loads(row["offer"])
+    return (f"سفارش #{row['id']} · {offer['label']}\n"
+            f"{providers.NAMES[offer['provider']]} · {offer['city']} · {offer['os']}\n"
+            f"مبلغ: {money(offer)}\nوضعیت: {STATUSES[row['status']]}")
+
+
+async def home(message, admin):
+    rows = [[button("☁️ خرید سرور", "buy"), button("📋 سفارش‌ها", "orders:0")],
+            [button("🖥 سرورهای من", "servers:0")]]
+    if admin:
+        rows.append([button("⚙️ مدیریت فروش", "admin")])
+    await message.reply_text(NAME, reply_markup=keyboard(rows))
+
+
+async def start(update, context):
+    if private(update):
+        context.user_data.clear()
+        await home(update.message, update.effective_user.id == settings(context)["admin"])
+
+
+async def best_effort(bot, chat, text, **kwargs):
+    try:
+        await bot.send_message(chat, text, **kwargs)
+        return True
+    except TelegramError:
+        log.warning("CloudDock notification could not be delivered")
+        return False
+
+
+async def login_message(bot, row, cipher):
+    login = json.loads(cipher.decrypt(row["login"]))
+    address = row["address"]
+    host = f"[{address}]" if ":" in address else address
+    text = f"✅ سرور سفارش #{row['id']} آماده است.\nIP: {address}\nSSH: {login['user']}@{host}\nپورت: {login.get('port', 22)}"
+    buttons = [[InlineKeyboardButton("📋 کپی IP", copy_text=CopyTextButton(address))]]
+    if login.get("password"):
+        text += f"\nرمز: {login['password']}"
+        if len(login["password"]) <= 256:
+            buttons.append([InlineKeyboardButton("📋 کپی رمز", copy_text=CopyTextButton(login["password"]))])
+    await bot.send_message(row["customer"], text, protect_content=True, reply_markup=keyboard(buttons))
+    if login.get("key"):
+        await bot.send_document(row["customer"], BytesIO(login["key"].encode()),
+                                filename=f"clouddock-{row['id']}.pem", protect_content=True)
+
+
+async def order_worker(context):
+    shop = settings(context)
+    db, cipher = shop["db"], shop["cipher"]
+    now = int(time.time())
+    for row in db.execute("""
+        SELECT * FROM orders WHERE status IN ('queued','provisioning') AND next_at<=?
+        ORDER BY next_at, id LIMIT 8
+    """, (now,)).fetchall():
+        oid = row["id"]
+        offer = json.loads(row["offer"])
+        provider = offer["provider"]
+        try:
+            if row["status"] == "queued":
+                login = await asyncio.to_thread(providers.new_login, provider, offer)
+                login["name"] = f"cd-{shop['tag']}-{oid}"
+                with db:
+                    claim = db.execute("UPDATE orders SET status='creating', login=? WHERE id=? AND status='queued'",
+                                       (cipher.encrypt(json.dumps(login).encode()), oid))
+                if not claim.rowcount:
+                    continue
+                remote = await providers.provision(provider, offer, oid, login, shop["tag"])
+                with db:
+                    db.execute("""
+                        UPDATE orders SET status='provisioning', remote_id=?, login=?, next_at=?, deadline=? WHERE id=?
+                    """, (remote, cipher.encrypt(json.dumps(login).encode()), now + 15, now + 3600, oid))
+                continue
+            if now >= row["deadline"]:
+                raise RuntimeError("Provisioning deadline reached")
+            login = json.loads(cipher.decrypt(row["login"]))
+            try:
+                result = await providers.inspect(provider, offer, row["remote_id"], login)
+            except providers.ERRORS:
+                result = None
+            if result is None:
+                with db:
+                    db.execute("UPDATE orders SET next_at=? WHERE id=?", (now + 30, oid))
+                continue
+            server_id, address = result
+            with db:
+                db.execute("""
+                    UPDATE orders SET status='ready', server_id=?, address=?, login=?, notified=0 WHERE id=?
+                """, (server_id, address, cipher.encrypt(json.dumps(login).encode()), oid))
+        except Exception as error:
+            log.warning("CloudDock order %s requires review (%s)", oid, type(error).__name__)
+            with db:
+                db.execute("UPDATE orders SET status='review', notified=0 WHERE id=?", (oid,))
+    for row in db.execute("""
+        SELECT * FROM orders WHERE status IN ('submitted','ready','review') AND notified=0
+        AND next_at<=? ORDER BY id LIMIT 8
+    """, (now,)).fetchall():
+        delivered = False
+        if row["status"] == "submitted":
+            oid = row["id"]
+            delivered = await best_effort(context.bot, shop["admin"],
+                f"{order_text(row)}\nمشتری: {row['customer']}\nشماره پیگیری: {row['reference']}",
+                reply_markup=keyboard([[button("✅ تأیید و ساخت", f"approve:{oid}"),
+                                        button("❌ رد پرداخت", f"reject:{oid}")]]))
+        elif row["status"] == "review":
+            delivered = await best_effort(context.bot, shop["admin"],
+                f"{order_text(row)}\nشناسهٔ سرویس: {row['remote_id'] or 'نامشخص'}\nابتدا وضعیت خرید را در ارائه‌دهنده بررسی کن.")
+            if delivered:
+                await best_effort(context.bot, row["customer"], f"سفارش #{row['id']} برای بررسی به مدیر ارجاع شد.")
+        else:
+            try:
+                await login_message(context.bot, row, cipher)
+                delivered = True
+            except TelegramError:
+                log.warning("CloudDock credentials delivery failed for order %s", row["id"])
+        with db:
+            db.execute("UPDATE orders SET notified=?, next_at=? WHERE id=? AND status=?",
+                       (int(delivered), now + 60, row["id"], row["status"]))
+
+
+async def listing(message, db, view, page, customer):
+    clauses = {"orders": "customer=?", "servers": "customer=? AND status='ready'",
+               "queue": "status IN ('submitted','queued','creating','provisioning','review')"}
+    args = () if view == "queue" else (customer,)
+    rows = db.execute(
+        f"SELECT * FROM orders WHERE {clauses[view]} ORDER BY id DESC LIMIT 9 OFFSET ?",
+        (*args, page * 8),
+    ).fetchall()
+    buttons = [[button(f"#{row['id']} · {json.loads(row['offer'])['label']} · {STATUSES[row['status']]}",
+                       f"{'inspect' if view == 'queue' else 'order'}:{row['id']}")] for row in rows[:8]]
+    pages = []
+    if page:
+        pages.append(button("⬅️ قبلی", f"{view}:{page - 1}"))
+    if len(rows) > 8:
+        pages.append(button("بعدی ➡️", f"{view}:{page + 1}"))
+    if pages:
+        buttons.append(pages)
+    await message.reply_text("انتخاب کن." if rows else "موردی پیدا نشد.", reply_markup=keyboard(buttons + [MENU]))
+
+
+async def show_order(message, row, admin, payment):
+    oid = row["id"]
+    text = order_text(row)
+    buttons = []
+    if admin:
+        text += f"\nآیدی مشتری: {row['customer']}\nشماره پیگیری: {row['reference'] or '—'}"
+        if row["remote_id"]:
+            text += f"\nشناسهٔ سرویس: {row['remote_id']}"
+        if row["status"] == "submitted":
+            buttons.append([button("✅ تأیید و ساخت", f"approve:{oid}"), button("❌ رد پرداخت", f"reject:{oid}")])
+    elif row["status"] == "payment":
+        text += f"\n\n{payment}\nبعد از پرداخت، شماره پیگیری تراکنش را ثبت کن."
+        buttons.append([button("ثبت شماره پیگیری", f"receipt:{oid}")])
+    elif row["status"] == "ready":
+        text += f"\nIP: {row['address']}"
+        buttons.append([button("🔑 اطلاعات ورود", f"login:{oid}")])
+        buttons.append([button(label, f"power:{oid}:{action}") for action, label in POWER.items()])
+    await message.reply_text(text, reply_markup=keyboard(buttons + [MENU]))
+
+
+async def shop_picker(message, state, offers, step, page=0):
+    field = {"city": "city", "plan": "label", "os": "os"}[step]
+    labels = sorted({offer[field] for offer in offers})
+    nonce = secrets.token_hex(4)
+    state.update(step=step, labels=labels, offers=offers, nonce=nonce)
+    offset = page * 8
+    rows = [[button(label, f"pick:{nonce}:{idx}")] for idx, label in enumerate(labels[offset:offset+8], offset)]
+    pages = []
+    if page:
+        pages.append(button("⬅️ قبلی", f"pickpage:{nonce}:{page - 1}"))
+    if len(labels) > offset + 8:
+        pages.append(button("بعدی ➡️", f"pickpage:{nonce}:{page + 1}"))
+    if pages:
+        rows.append(pages)
+    await message.reply_text({"city": "شهر را انتخاب کن.", "plan": "پلن را انتخاب کن.", "os": "سیستم‌عامل را انتخاب کن."}[step],
+                             reply_markup=keyboard(rows + [MENU]))
+
+
+async def callbacks(update, context):
+    query = update.callback_query
+    await query.answer()
+    if not private(update):
+        return
+    shop = settings(context)
+    db, admin, user = shop["db"], shop["admin"], update.effective_user.id
+    msg = query.message
+    action, *parts = query.data.split(":")
+    if action in {"admin", "toggle", "queue", "inspect", "approve", "reject"} and user != admin:
+        return
+    if action == "home":
+        context.user_data.clear()
+        await home(msg, user == admin)
+    elif action == "buy":
+        context.user_data.clear()
+        await msg.reply_text("دیتاسنتر را انتخاب کن.", reply_markup=keyboard([
+            *[[button(name, f"provider:{key}")] for key, name in providers.NAMES.items()], MENU,
+        ]))
+    elif action == "provider":
+        provider = parts[0]
+        offers = [offer for offer in store.offers(db) if offer["provider"] == provider]
+        if not offers or not store.enabled(db, provider) or not providers.configured(provider):
+            await msg.reply_text("ظرفیت فعلاً تمام شده.", reply_markup=keyboard([[button("⬅️ دیتاسنترها", "buy")], MENU]))
+            return
+        state = context.user_data["catalog"] = {}
+        await shop_picker(msg, state, offers, "city")
+    elif action in {"pick", "pickpage"}:
+        state = context.user_data.get("catalog", {})
+        nonce, raw = parts
+        if nonce != state.get("nonce"):
+            await msg.reply_text("انتخاب منقضی شده. دوباره از منوی خرید وارد شو.")
+            return
+        index = int(raw)
+        step = state["step"]
+        if action == "pickpage":
+            if index * 8 < len(state["labels"]):
+                await shop_picker(msg, state, state["offers"], step, index)
+            return
+        if index >= len(state["labels"]):
+            return
+        field = {"city": "city", "plan": "label", "os": "os"}[step]
+        label = state["labels"][index]
+        offers = [offer for offer in state["offers"] if offer[field] == label]
+        if step != "os":
+            await shop_picker(msg, state, offers, "plan" if step == "city" else "os")
+            return
+        nonce = secrets.token_hex(8)
+        state.update(nonce=nonce, quotes=offers)
+        await msg.reply_text("تعرفه را انتخاب و ثبت سفارش را تأیید کن.", reply_markup=keyboard([
+            *[[button(f"ثبت {offer['sku']} · {money(offer)}", f"checkout:{nonce}:{idx}")]
+              for idx, offer in enumerate(offers[:8])], MENU,
+        ]))
+    elif action == "checkout":
+        state = context.user_data.get("catalog", {})
+        nonce, index = parts[0], int(parts[1])
+        quotes = state.get("quotes", [])
+        if nonce != state.get("nonce") or index >= len(quotes):
+            await msg.reply_text("پیشنهاد منقضی شده. دوباره از منوی خرید وارد شو.")
+            return
+        offer = quotes[index]
+        if (not store.enabled(db, offer["provider"]) or not providers.configured(offer["provider"])
+                or offer not in store.offers(db)):
+            await msg.reply_text("ظرفیت یا تعرفه تغییر کرده. دوباره از منوی خرید وارد شو.")
+            return
+        if not shop["payment"]:
+            await msg.reply_text("روش پرداخت هنوز آماده نیست.")
+            return
+        state.pop("nonce")
+        with db:
+            cursor = db.execute("INSERT INTO orders(customer,offer) VALUES (?,?)",
+                                (user, json.dumps(offer, ensure_ascii=False)))
+        await show_order(msg, store.order(db, cursor.lastrowid, user), False, shop["payment"])
+    elif action in {"orders", "servers", "queue"}:
+        await listing(msg, db, action, int(parts[0]), user)
+    elif action in {"admin", "toggle"}:
+        if action == "toggle" and parts[0] in providers.NAMES:
+            with db:
+                db.execute("""
+                    INSERT INTO capacity VALUES (?,1)
+                    ON CONFLICT(provider) DO UPDATE SET enabled=1-enabled
+                """, (parts[0],))
+        rows = [[button(f"{'🟢' if store.enabled(db, key) else '⚪'} {name}"
+                        f"{'' if providers.configured(key) else ' · بدون اتصال'}", f"toggle:{key}")]
+                for key, name in providers.NAMES.items()]
+        await msg.reply_text("مدیریت ظرفیت دیتاسنترها\nتعرفه‌ها: /plans", reply_markup=keyboard(
+            rows + [[button("📋 سفارش‌های فعال", "queue:0")], MENU],
+        ))
+    else:
+        await order_action(query, context, action, parts, user)
+
+
+async def order_action(query, context, action, parts, user):
+    shop = settings(context)
+    db = shop["db"]
+    admin_action = action in {"inspect", "approve", "reject"}
+    oid = int(parts[0])
+    row = store.order(db, oid, None if admin_action else user)
+    msg = query.message
+    if not row:
+        await msg.reply_text("سفارش پیدا نشد.")
+        return
+    if action in {"order", "inspect"}:
+        await show_order(msg, row, admin_action, shop["payment"])
+    elif action == "receipt" and row["status"] == "payment":
+        context.user_data["receipt"] = oid
+        await msg.reply_text("شماره پیگیری تراکنش را بفرست. اطلاعات کارت یا رمز را وارد نکن.")
+    elif action in {"approve", "reject"}:
+        status = "queued" if action == "approve" else "rejected"
+        with db:
+            changed = db.execute("""
+                UPDATE orders SET status=?, next_at=0 WHERE id=? AND status='submitted'
+            """, (status, oid)).rowcount
+        if changed:
+            text = f"سفارش #{oid} · {STATUSES[status]}"
+            await msg.reply_text(text)
+            await best_effort(context.bot, row["customer"], text)
+        else:
+            await msg.reply_text("این سفارش قبلاً بررسی شده.")
+    elif action == "login" and row["status"] == "ready":
+        await login_message(context.bot, row, shop["cipher"])
+    elif action in {"power", "runpower"} and row["status"] == "ready":
+        operation = parts[1]
+        offer = json.loads(row["offer"])
+        if action == "power":
+            nonce = secrets.token_hex(8)
+            context.user_data["power"] = (oid, operation, nonce)
+            await msg.reply_text(f"{POWER[operation]} سرور سفارش #{oid}؟", reply_markup=keyboard([[
+                button("تأیید", f"runpower:{oid}:{operation}:{nonce}"), button("انصراف", f"order:{oid}"),
+            ]]))
+        elif context.user_data.pop("power", None) == (oid, operation, parts[2]):
+            try:
+                await providers.power(offer["provider"], offer, row["server_id"], operation, secrets.token_hex(16))
+            except (*providers.ERRORS, KeyError, ValueError):
+                await msg.reply_text("اجرای عملیات تأیید نشد. وضعیت سرور را بررسی کن.")
+            else:
+                await msg.reply_text("درخواست عملیات به دیتاسنتر ارسال شد.")
+
+
+async def receipt(update, context):
+    if not private(update) or not (oid := context.user_data.get("receipt")):
+        return
+    value = update.message.text.strip()
+    if not re.fullmatch(r"[A-Za-z0-9._-]{4,80}", value) or re.fullmatch(r"\d{16}", value):
+        await update.message.reply_text("شماره پیگیری معتبر را با حروف انگلیسی یا عدد وارد کن. شماره کارت را نفرست.")
+        return
+    db = settings(context)["db"]
+    try:
+        with db:
+            changed = db.execute("""
+                UPDATE orders SET reference=?, status='submitted', notified=0, next_at=0
+                WHERE id=? AND customer=? AND status='payment'
+            """, (value, oid, update.effective_user.id)).rowcount
+    except sqlite3.IntegrityError:
+        await update.message.reply_text("شماره پیگیری قبلاً ثبت شده. شماره درست را بفرست.")
+        return
+    context.user_data.pop("receipt", None)
+    await update.message.reply_text("درخواست برای بررسی پرداخت ثبت شد." if changed else "این سفارش قابل ثبت نیست.")
+
+
+def owner(update, context):
+    return private(update) and update.effective_user.id == settings(context)["admin"]
+
+
+async def admin_text(update, context):
+    if not owner(update, context):
+        return
+    db = settings(context)["db"]
+    command, _, value = update.message.text.partition(" ")
+    command = command.split("@", 1)[0].lower()
+    if command == "/update":
+        await updater.update(update.message, context, db)
+        return
+    if command == "/plans":
+        rows = store.offers(db)
+        lines = [f"{offer['sku']} · {providers.NAMES[offer['provider']]} · {money(offer)}" for offer in rows]
+        for offset in range(0, len(lines) or 1, 25):
+            await update.message.reply_text("\n".join(lines[offset:offset+25]) or "تعرفه‌ای ثبت نشده. نمونهٔ /plan در README است.")
+        return
+    if command == "/unplan":
+        with db:
+            changed = db.execute("UPDATE offers SET enabled=0 WHERE sku=?", (value.strip(),)).rowcount
+        await update.message.reply_text("تعرفه غیرفعال شد." if changed else "تعرفه پیدا نشد.")
+        return
+    if command == "/attach":
+        parts = value.split()
+        if len(parts) != 2 or not parts[0].isdigit() or not re.fullmatch(r"[a-zA-Z0-9._-]{1,80}", parts[1]):
+            await update.message.reply_text("نمونه: /attach 12 شناسه-سرویس")
+            return
+        with db:
+            changed = db.execute("""
+                UPDATE orders SET remote_id=?, status='provisioning', next_at=0, deadline=?
+                WHERE id=? AND status='review' AND login IS NOT NULL
+            """, (parts[1], int(time.time()) + 3600, int(parts[0]))).rowcount
+        await update.message.reply_text("بررسی سرور موجود شروع شد." if changed else "سفارش قابل بازیابی نیست.")
+        return
+    try:
+        offer = validate_offer(json.loads(value))
+    except (ValueError, KeyError, TypeError, ArithmeticError):
+        await update.message.reply_text("قالب تعرفه معتبر نیست. نمونهٔ /plan و فیلدهای ارائه‌دهنده را در README بررسی کن.")
+        return
+    store.save_offer(db, offer)
+    await update.message.reply_text(f"✅ تعرفهٔ {offer['sku']} با قیمت {money(offer)} ثبت شد.")
+
+
+def validate_offer(offer):
+    fields = ("sku", "provider", "city", "label", "os", "currency")
+    if any(not isinstance(offer[k], str) or not 1 <= len(offer[k]) <= 64 for k in fields):
+        raise ValueError("Invalid text fields")
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,25}", offer["sku"]) or not re.fullmatch(r"[A-Z]{3}", offer["currency"]):
+        raise ValueError("Invalid SKU or currency")
+    amount = Decimal(str(offer["price"]))
+    if not amount.is_finite() or not 0 < amount <= 1_000_000_000_000 or amount != amount.quantize(Decimal("0.01")):
+        raise ValueError("Invalid price")
+    offer["price"] = str(amount)
+    provider = offer["provider"]
+    required = {
+        "aws": ("image", "type", "subnet", "group"), "kamatera": ("datacenter", "disk_src_0", "cpu", "ram", "disk_size_0"),
+        "hetzner": ("location", "server_type", "image"), "linode": ("region", "type", "image"),
+        "vultr": ("region", "plan", "os_id"), "cherry": ("region", "plan", "image", "cycle"),
+        "doprax": ("plan", "location"), "nocthost": ("providerId", "regionId", "planId", "osId"),
+    }[provider]
+    allowed = {
+        "kamatera": ("traffic",), "nocthost": ("publicIpv4",),
+    }.get(provider, ())
+    form = offer["form"]
+    if not isinstance(form, dict) or not set(required) <= form.keys() or set(form) - set(required + allowed):
+        raise ValueError("Invalid provider form")
+    if any(type(value) not in (str, int, bool) or isinstance(value, str) and len(value) > 160 for value in form.values()):
+        raise ValueError("Invalid provider form values")
+    if "windows" in offer["os"].lower() or (provider == "nocthost" and str(form["osId"]) in {"2514", "501", "371"}):
+        raise ValueError("Linux required")
+    if provider == "aws" and not re.fullmatch(r"[a-z0-9-]{5,32}", offer["region_id"]):
+        raise ValueError("Invalid AWS region")
+    if provider == "cherry" and (type(offer["project_id"]) is not int or offer["project_id"] < 1):
+        raise ValueError("Invalid Cherry project")
+    if "user" in offer and not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", offer["user"]):
+        raise ValueError("Invalid login name")
+    return offer
+
+
+def main():
+    logging.basicConfig(level=logging.WARNING)
+    os.umask(0o077)
+    path = Path(os.getenv("CLOUDDOCK_DATA", "~/.local/share/clouddock")).expanduser()
+    path.mkdir(parents=True, exist_ok=True)
+    tag = os.environ["CLOUDDOCK_ACCOUNT_TAG"]
+    if not re.fullmatch(r"[a-z0-9-]{3,18}", tag):
+        raise ValueError("CLOUDDOCK_ACCOUNT_TAG must be a stable lowercase identifier")
+    app = Application.builder().token(os.environ["CLOUDDOCK_BOT_TOKEN"]).build()
+    db = store.open_db(path / "orders.sqlite3")
+    app.bot_data["shop"] = {
+        "db": db, "cipher": Fernet(os.environ["CLOUDDOCK_DATA_KEY"].encode()), "tag": tag,
+        "payment": os.getenv("CLOUDDOCK_PAYMENT", ""), "admin": int(os.environ["CLOUDDOCK_ADMIN_ID"]),
+    }
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler(("plan", "plans", "unplan", "attach", "update"), admin_text))
+    app.add_handler(CallbackQueryHandler(callbacks, pattern=(
+        r"^(?:home|buy|admin|(?:provider|toggle):[a-z]+|(?:order|receipt|login|inspect|approve|reject):[0-9]{1,18}"
+        r"|(?:orders|servers|queue):[0-9]{1,9}|(?:pick|pickpage|checkout):[a-f0-9]{8,16}:[0-9]{1,9}"
+        r"|power:[0-9]{1,18}:(?:start|stop|reboot)|runpower:[0-9]{1,18}:(?:start|stop|reboot):[a-f0-9]{16})$"
+    )))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, receipt))
+    app.job_queue.run_repeating(order_worker, interval=15, first=2, job_kwargs={"max_instances": 1})
+    if db.execute("SELECT 1 FROM update_message WHERE id=1").fetchone():
+        app.job_queue.run_repeating(updater.finish, interval=20, first=2)
+    app.run_polling(allowed_updates=["message", "callback_query"])
+
+
+if __name__ == "__main__":
+    main()
