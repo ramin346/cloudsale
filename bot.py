@@ -63,7 +63,7 @@ def provider_credential(shop, provider):
 
 def money(offer):
     if offer.get("period") == "hourly" and "hours" not in offer:
-        return f"{Decimal(offer['price']).normalize():f} {offer['currency']}/ساعت"
+        return f"{Decimal(offer['price']).normalize():f} {offer['currency']}/h"
     return f"{Decimal(offer['price']):,.2f} {offer['currency']}"
 
 
@@ -301,7 +301,7 @@ def shop_price_sort_key(offer):
 
 def shop_plan_caption(name, offers):
     rates = []
-    for period, suffix in (("hourly", "ساعت"), ("monthly", "ماه")):
+    for period, suffix in (("hourly", "h"), ("monthly", "m")):
         prices = {}
         for offer in offers:
             if offer.get("period", "monthly") == period:
@@ -346,7 +346,7 @@ async def shop_picker(message, state, offers, step, page=0):
             caption = shop_plan_caption(label, group)
             if caption == label[:64]:
                 prices = " · ".join(sorted({money(offer) if offer.get("period") == "hourly"
-                                            else f"{money(offer)}/ماه" for offer in group}))
+                                            else f"{money(offer)}/m" for offer in group}))
                 price_overflow.append(f"{label[:64]} · {prices}")
         else:
             caption = label
@@ -506,7 +506,7 @@ async def show_shop_quotes(message, state, page=0):
     nonce = state["nonce"] = secrets.token_hex(8)
     offers = state["quotes"]
     offset = page * 8
-    rows = [[button(f"{'ساعتی' if offer.get('period') == 'hourly' else 'ماهانه'} · {money(offer)} · {offer['sku']}",
+    rows = [[button(f"{money(offer)}{'' if offer.get('period') == 'hourly' else '/m'} · {offer['sku']}",
                     f"checkout:{nonce}:{idx}")]
             for idx, offer in enumerate(offers[offset:offset+8], offset)]
     pages = []
@@ -816,7 +816,7 @@ async def callbacks(update, context):
             state["hourly_index"] = index
             await msg.reply_text(
                 f"نرخ: {money(offer)}\nمدت پیش‌پرداخت را انتخاب کن. تمدید یا جمع‌آوری سرویس با پشتیبانی انجام می‌شود.",
-                reply_markup=keyboard([[button(f"{hours} ساعت · {money(pricing.order_price(offer, hours))}",
+                reply_markup=keyboard([[button(f"{hours}h · {money(pricing.order_price(offer, hours))}",
                                                f"buyhours:{nonce}:{index}:{hours}")]
                                        for hours in (6, 12, 24, 48, 72, 168)] + [MENU]),
             )
