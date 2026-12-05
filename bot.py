@@ -1,6 +1,7 @@
 """CloudDock Telegram storefront."""
 
 import asyncio
+import hashlib
 from decimal import Decimal
 from io import BytesIO
 import json
@@ -19,6 +20,8 @@ from telegram.ext import Application, CallbackQueryHandler, CommandHandler, Mess
 
 import providers
 import pricing
+import tariff_catalog
+import nocthost
 import store
 import updater
 
@@ -418,6 +421,134 @@ async def customer_input(update, context, draft):
     ]))
 
 
+async def tariff_picker(message, state, step, choices, page=0):
+    state.update(step=step, choices=choices, nonce=secrets.token_hex(8))
+    nonce = state["nonce"]
+    offset = page * 8
+    rows = [[button(label, f"tf:{nonce}:pick:{index}")] for index, (_, label) in enumerate(choices[offset:offset+8], offset)]
+    pages = []
+    if page:
+        pages.append(button("⬅️ قبلی", f"tf:{nonce}:page:{page - 1}"))
+    if offset + 8 < len(choices):
+        pages.append(button("بعدی ➡️", f"tf:{nonce}:page:{page + 1}"))
+    if pages:
+        rows.append(pages)
+    prompt = {"provider": "دیتاسنتر را انتخاب کن.", "backend": "ارائه‌دهندهٔ NoctHost را انتخاب کن.",
+              "city": "موقعیت را انتخاب کن.", "plan": "پلن را انتخاب کن.", "image": "سیستم‌عامل را انتخاب کن."}[step]
+    await message.reply_text(prompt if choices else "گزینهٔ قابل ثبت پیدا نشد.",
+                             reply_markup=keyboard(rows + [[button("↩️ شروع دوباره", "newplan"), button("⬅️ تنظیمات", "setup")]]))
+
+
+async def tariff_preview(message, state, base):
+    offer = pricing.apply_markup(validate_offer({**state["offer"], "base_price": base}), base)
+    nonce = secrets.token_hex(8)
+    state.update(step="confirm", offer=offer, nonce=nonce)
+    await message.reply_text(
+        f"{providers.NAMES[offer['provider']]} · {offer['city']}\n{offer['label']} · {offer['os']}\n"
+        f"قیمت پایه: {offer['base_price']} {offer['currency']}\nقیمت فروش با ۲۰٪ افزایش: {money(offer)}",
+        reply_markup=keyboard([[button("✅ ثبت و فعال‌سازی فروش", f"tf:{nonce}:save:0")],
+                               [button("↩️ شروع دوباره", "newplan"), button("انصراف", "setup")]]),
+    )
+
+
+async def tariff_button(update, context):
+    query = update.callback_query
+    await query.answer()
+    if not owner(update, context):
+        return
+    message = query.message
+    shop = settings(context)
+    db = shop["db"]
+    if query.data == "newplan":
+        context.user_data.clear()
+        state = context.user_data["tariff"] = {}
+        await tariff_picker(message, state, "provider", [
+            (key, providers.NAMES[key]) for key in pricing.LIVE_MONTHLY if store.credential(db, key)
+        ])
+        if not state["choices"]:
+            await message.reply_text("اول کلید یکی از دیتاسنترهای پشتیبانی‌شده را در تنظیمات فروشگاه ثبت کن.")
+        return
+    _, nonce, action, raw = query.data.split(":")
+    state = context.user_data.get("tariff", {})
+    if nonce != state.get("nonce"):
+        await message.reply_text("دکمه منقضی شده. ثبت تعرفه را دوباره باز کن.")
+        return
+    index = int(raw)
+    step = state["step"]
+    if action == "save":
+        if step != "confirm":
+            return
+        offer = state["offer"]
+        provider = offer["provider"]
+        if not store.credential(db, provider):
+            await message.reply_text("اول اتصال دیتاسنتر را ثبت کن.")
+            return
+        context.user_data.pop("tariff")
+        store.save_offer(db, offer, enable_provider=True)
+        await message.reply_text(price_confirmation(offer) + "\nفروش این دیتاسنتر فعال شد.",
+                                 reply_markup=keyboard([[button("ثبت تعرفهٔ دیگر", "newplan"), button("مدیریت فروش", "admin")]]))
+        return
+    if step not in {"provider", "backend", "city", "plan", "image"}:
+        return
+    choices = state["choices"]
+    if action == "page":
+        if index * 8 < len(choices):
+            await tariff_picker(message, state, step, choices, index)
+        return
+    if index >= len(choices):
+        return
+    value, label = choices[index]
+    try:
+        provider = value if step == "provider" else state["provider"]
+        token = provider_credential(shop, provider)
+        if step == "provider":
+            state["provider"] = provider
+            if provider == "nocthost":
+                rows = (await nocthost.request(token, "GET", "/pricing"))["offers"]
+                state["noct_offers"] = [row for row in rows if not row["planId"].startswith("win-")]
+                backends = sorted({row["providerId"] for row in state["noct_offers"]})
+                await tariff_picker(message, state, "backend", [(key, key) for key in backends])
+            else:
+                await tariff_picker(message, state, "city", await tariff_catalog.regions(provider, token))
+        elif step == "backend":
+            state["noct_offers"] = [row for row in state["noct_offers"] if row["providerId"] == value]
+            regions = sorted({row["regionId"] for row in state["noct_offers"]})
+            await tariff_picker(message, state, "city", [(key, tariff_catalog.hetzner.location_label(key) if value == "hetzner" else key)
+                                                               for key in regions])
+        elif step == "city":
+            state.update(region=value, city=label)
+            if provider == "nocthost":
+                plans = [
+                    (row, f"{row['planId']} · {row.get('name') or row.get('kind') or ''}".rstrip(" ·"))
+                    for row in state["noct_offers"] if row["regionId"] == value
+                ]
+            else:
+                plans = await tariff_catalog.plans(provider, token, value)
+            await tariff_picker(message, state, "plan", plans)
+        elif step == "plan":
+            state.update(plan=value, plan_label=label)
+            await tariff_picker(message, state, "image", await tariff_catalog.images(provider, token, value))
+        else:
+            form = tariff_catalog.form_for(provider, state["region"], state["plan"], value)
+            identity = hashlib.sha256(json.dumps([provider, form], sort_keys=True).encode()).hexdigest()[:14]
+            state["offer"] = {"sku": f"{provider}-{identity}", "provider": provider, "city": state["city"][:64],
+                              "label": state["plan_label"][:64], "os": str(label)[:64],
+                              "currency": pricing.LIVE_MONTHLY[provider], "form": form}
+            try:
+                base = (await pricing.monthly_cost(provider, form, token) if provider == "nocthost"
+                        else tariff_catalog.selected_monthly_cost(provider, state["plan"], state["region"]))
+                if base is None:
+                    raise ValueError("Price unavailable")
+                await tariff_preview(message, state, base)
+            except (*providers.ERRORS, ArithmeticError, ValueError, KeyError, TypeError):
+                state.update(step="manual", nonce=None)
+                await message.reply_text("قیمت پایهٔ این ترکیب از API دریافت نشد. ارز و مبلغ را بفرست، مثلاً USD 10.00.",
+                                         reply_markup=keyboard([[button("انصراف", "setup")]]))
+    except (*providers.ERRORS, InvalidToken, KeyError, TypeError, ValueError):
+        await message.reply_text("گزینه‌های دیتاسنتر دریافت نشد. اتصال API را بررسی کن و دوباره وارد شو.",
+                                 reply_markup=keyboard([[button("↩️ ثبت تعرفه", "newplan")]]))
+
+
 async def callbacks(update, context):
     query = update.callback_query
     await query.answer()
@@ -433,6 +564,7 @@ async def callbacks(update, context):
     if action in admin_actions and user != admin:
         return
     store.remember_customer(db, update.effective_user, int(time.time()))
+    context.user_data.pop("tariff", None)
     if action != "walletpayok":
         context.user_data.pop("wallet_payment", None)
     if action != "customerconfirm":
@@ -514,7 +646,7 @@ async def callbacks(update, context):
             [button("💳 متن پرداخت", "paytext"), button("💰 ثبت یا تغییر تعرفه", "newplan")],
             [button("⬅️ مدیریت فروش", "admin"), *MENU],
         ]))
-    elif action in {"apikey", "paytext", "newplan"}:
+    elif action in {"apikey", "paytext"}:
         context.user_data.clear()
         if action == "apikey":
             provider = parts[0]
@@ -529,13 +661,6 @@ async def callbacks(update, context):
         elif action == "paytext":
             context.user_data["setup_input"] = ("payment", None)
             text = "متن راهنمای پرداختی که مشتری می‌بیند را بفرست."
-        else:
-            context.user_data["setup_input"] = ("plan", None)
-            text = 'تعرفه را با قیمت پایه به‌صورت JSON بفرست. برای قیمت ماهانهٔ API از auto استفاده کن. نمونه:\n' + json.dumps({
-                "sku": "hel-small-u24", "provider": "hetzner", "city": "Helsinki", "label": "2 vCPU / 4 GB",
-                "os": "Ubuntu 24.04", "base_price": "auto", "currency": "EUR",
-                "form": {"location": "hel1", "server_type": "cx23", "image": "ubuntu-24.04"},
-            })
         await msg.reply_text(text, reply_markup=keyboard([[button("⬅️ تنظیمات فروشگاه", "setup")]]))
     elif action in {"wallet", "profile", "support", "users", "finduser", "customer", "messageuser", "credit", "debit", "customerconfirm"}:
         await customer_menu(msg, context, action, parts, user)
@@ -671,6 +796,18 @@ async def setup_input(update, context, draft):
 
 
 async def receipt(update, context):
+    tariff = context.user_data.get("tariff", {})
+    if owner(update, context) and tariff.get("step") == "manual":
+        match = re.fullmatch(r"([A-Z]{3})\s+([0-9]{1,12}(?:\.[0-9]{1,6})?)", update.message.text.strip().upper())
+        if not match:
+            await update.message.reply_text("ارز و قیمت پایه را مانند USD 10.00 بفرست.")
+            return
+        tariff["offer"]["currency"] = match[1]
+        try:
+            await tariff_preview(update.message, tariff, match[2])
+        except (ValueError, KeyError, TypeError, ArithmeticError):
+            await update.message.reply_text("قیمت معتبر نیست. مبلغ پایه را دوباره بفرست.")
+        return
     if private(update) and (customer_draft := context.user_data.get("customer_input")):
         await customer_input(update, context, customer_draft)
         return
@@ -816,8 +953,9 @@ def main():
     }
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler(("plan", "plans", "unplan", "cost", "attach", "update"), admin_text))
+    app.add_handler(CallbackQueryHandler(tariff_button, pattern=r"^(?:newplan|tf:[a-f0-9]{16}:(?:pick|page|save):[0-9]{1,8})$"))
     app.add_handler(CallbackQueryHandler(callbacks, pattern=(
-        r"^(?:home|buy|admin|setup|paytext|newplan|wallet|profile|support|finduser|updatebot|(?:provider|toggle|apikey):[a-z]+|(?:order|receipt|login|inspect|approve|reject|customer|messageuser|credit|debit|walletpay):[0-9]{1,18}"
+        r"^(?:home|buy|admin|setup|paytext|wallet|profile|support|finduser|updatebot|(?:provider|toggle|apikey):[a-z]+|(?:order|receipt|login|inspect|approve|reject|customer|messageuser|credit|debit|walletpay):[0-9]{1,18}"
         r"|walletpayok:[0-9]{1,18}:[a-f0-9]{16}|customerconfirm:[a-f0-9]{16}|(?:orders|servers|queue|users):[0-9]{1,9}|(?:pick|pickpage|checkout):[a-f0-9]{8,16}:[0-9]{1,9}"
         r"|power:[0-9]{1,18}:(?:start|stop|reboot)|runpower:[0-9]{1,18}:(?:start|stop|reboot):[a-f0-9]{16})$"
     )))

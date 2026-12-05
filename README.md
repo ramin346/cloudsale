@@ -33,7 +33,7 @@ sudo systemctl enable --now clouddock
 
 ## تعرفه‌ها
 
-هر ترکیب قابل فروش از دکمهٔ **ثبت یا تغییر تعرفه**، یا با دستور `/plan` و JSON یک‌خطی در چت خصوصی مدیر ثبت می‌شود. نمونه:
+برای هتزنر، Vultr، Linode و NoctHost از **مدیریت فروش ← تنظیمات فروشگاه ← ثبت یا تغییر تعرفه**، گزینه‌ها را با دکمه انتخاب کن. قبل از ثبت، قیمت پایه و قیمت با ۲۰٪ افزایش نمایش داده می‌شود. تأیید نهایی ظرفیت همان دیتاسنتر را فعال می‌کند. مسیر `/plan` و JSON یک‌خطی هم برای ثبت دستی در چت مدیر در دسترس است. نمونه:
 
 ```text
 /plan {"sku":"hel-small-u24","provider":"hetzner","city":"Helsinki","label":"2 vCPU / 4 GB","os":"Ubuntu 24.04","base_price":"auto","currency":"EUR","form":{"location":"hel1","server_type":"cx23","image":"ubuntu-24.04"}}

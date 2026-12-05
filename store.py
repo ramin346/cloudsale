@@ -64,12 +64,14 @@ def offers(db):
     return [json.loads(row[0]) for row in db.execute("SELECT data FROM offers WHERE enabled=1 ORDER BY sku")]
 
 
-def save_offer(db, offer):
+def save_offer(db, offer, *, enable_provider=False):
     with db:
         db.execute("""
             INSERT INTO offers VALUES (?, ?, 1)
             ON CONFLICT(sku) DO UPDATE SET data=excluded.data, enabled=1
         """, (offer["sku"], json.dumps(offer, ensure_ascii=False)))
+        if enable_provider:
+            db.execute("INSERT OR REPLACE INTO capacity VALUES (?,1)", (offer["provider"],))
 
 
 def order(db, order_id, customer=None):

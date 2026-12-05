@@ -50,7 +50,7 @@ async def update(message, context, db):
         await git("fetch", "--", "origin")
         revision = await git("rev-parse", upstream)
         await show(50, "در حال بررسی فایل‌های نسخه")
-        for path in ("bot.py", "store.py", "providers.py", "updater.py", "pricing.py"):
+        for path in ("bot.py", "store.py", "providers.py", "updater.py", "pricing.py", "tariff_catalog.py"):
             compile(await git("show", f"{revision}:{path}"), path, "exec")
         await show(75, "در حال اعمال نسخه")
         await git("merge", "--ff-only", revision)
