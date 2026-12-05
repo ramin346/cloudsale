@@ -289,22 +289,72 @@ async def show_order(message, row, admin, payment):
     await message.reply_text(text, reply_markup=keyboard(buttons + [MENU]))
 
 
+def shop_plan_key(offer):
+    image_keys = {"image", "os_id", "osId", "disk_src_0"}
+    form = {key: value for key, value in offer["form"].items() if key not in image_keys}
+    return json.dumps([offer["provider"], offer.get("region_id"), offer.get("project_id"), form], sort_keys=True)
+
+
+def shop_plan_caption(name, offers):
+    rates = []
+    for period, suffix in (("hourly", "ساعت"), ("monthly", "ماه")):
+        prices = {}
+        for offer in offers:
+            if offer.get("period", "monthly") == period:
+                prices.setdefault(offer["currency"], set()).add(Decimal(offer["price"]))
+        for currency, amounts in sorted(prices.items()):
+            low, high = min(amounts), max(amounts)
+            first = format(low.normalize(), "f")
+            last = format(high.normalize(), "f")
+            rate = first if low == high else f"{first}–{last}"
+            rates.append(f"{rate} {currency}/{suffix}")
+    price_text = " · ".join(rates)
+    available = 64 - len(price_text) - 3
+    if available < 5:
+        return name[:64]
+    if len(name) > available:
+        name = name[:available - 1].rstrip() + "…"
+    return f"{name} · {price_text}"
+
+
 async def shop_picker(message, state, offers, step, page=0):
-    field = {"city": "city", "plan": "label", "os": "os"}[step]
-    labels = sorted({offer[field] for offer in offers})
+    if step == "plan":
+        groups = {}
+        for offer in offers:
+            groups.setdefault(shop_plan_key(offer), []).append(offer)
+        groups = sorted(groups.values(), key=lambda group: group[0]["label"].casefold())
+        choices = [(group[0]["label"], group) for group in groups]
+    else:
+        groups = {}
+        for offer in offers:
+            groups.setdefault(offer[step], []).append(offer)
+        choices = sorted(groups.items())
     nonce = secrets.token_hex(4)
-    state.update(step=step, labels=labels, offers=offers, nonce=nonce)
+    state.update(step=step, choices=choices, offers=offers, nonce=nonce)
     offset = page * 8
-    rows = [[button(label, f"pick:{nonce}:{idx}")] for idx, label in enumerate(labels[offset:offset+8], offset)]
+    rows = []
+    price_overflow = []
+    for idx, (label, group) in enumerate(choices[offset:offset+8], offset):
+        if step == "plan":
+            caption = shop_plan_caption(label, group)
+            if caption == label[:64]:
+                prices = " · ".join(sorted({money(offer) if offer.get("period") == "hourly"
+                                            else f"{money(offer)}/ماه" for offer in group}))
+                price_overflow.append(f"{label[:64]} · {prices}")
+        else:
+            caption = label
+        rows.append([button(caption, f"pick:{nonce}:{idx}")])
     pages = []
     if page:
         pages.append(button("⬅️ قبلی", f"pickpage:{nonce}:{page - 1}"))
-    if len(labels) > offset + 8:
+    if len(choices) > offset + 8:
         pages.append(button("بعدی ➡️", f"pickpage:{nonce}:{page + 1}"))
     if pages:
         rows.append(pages)
-    await message.reply_text({"city": "شهر را انتخاب کن.", "plan": "پلن را انتخاب کن.", "os": "سیستم‌عامل را انتخاب کن."}[step],
-                             reply_markup=keyboard(rows + [MENU]))
+    prompt = {"city": "شهر را انتخاب کن.", "plan": "پلن را انتخاب کن.", "os": "سیستم‌عامل را انتخاب کن."}[step]
+    if price_overflow:
+        prompt += "\n\n" + "\n".join(price_overflow)[:3600]
+    await message.reply_text(prompt, reply_markup=keyboard(rows + [MENU]))
 
 
 def wallet_text(db, customer):
@@ -714,16 +764,16 @@ async def callbacks(update, context):
             await msg.reply_text("انتخاب منقضی شده. دوباره از منوی خرید وارد شو.")
             return
         index = int(raw)
-        step = state["step"]
+        step = state.get("step")
+        if step not in {"city", "plan", "os"}:
+            return
         if action == "pickpage":
-            if index * 8 < len(state["labels"]):
+            if index * 8 < len(state["choices"]):
                 await shop_picker(msg, state, state["offers"], step, index)
             return
-        if index >= len(state["labels"]):
+        if index >= len(state["choices"]):
             return
-        field = {"city": "city", "plan": "label", "os": "os"}[step]
-        label = state["labels"][index]
-        offers = [offer for offer in state["offers"] if offer[field] == label]
+        _, offers = state["choices"][index]
         if step != "os":
             if step == "plan":
                 offers = [{**offer, **image, "_source": offer}
@@ -732,6 +782,7 @@ async def callbacks(update, context):
             await shop_picker(msg, state, offers, "plan" if step == "city" else "os")
             return
         state["quotes"] = offers
+        state.pop("step", None)
         await show_shop_quotes(msg, state)
     elif action == "quotepage":
         state = context.user_data.get("catalog", {})
