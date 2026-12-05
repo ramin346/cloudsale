@@ -18,6 +18,7 @@ from telegram.error import TelegramError
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, MessageHandler, filters
 
 import providers
+import pricing
 import store
 import updater
 
@@ -59,6 +60,39 @@ def provider_credential(shop, provider):
 
 def money(offer):
     return f"{Decimal(offer['price']):,.2f} {offer['currency']}"
+
+
+def sale_setup_status(db, provider, count):
+    if not store.credential(db, provider):
+        return "کلید API ثبت نشده"
+    if not count:
+        return "تعرفه ثبت نشده"
+    if not store.enabled(db, provider):
+        return "ظرفیت خاموش است"
+    return f"فعال · {count} تعرفه"
+
+
+async def prepare_offer(shop, offer):
+    offer = validate_offer(offer)
+    cost = offer["base_price"]
+    if str(cost).lower() == "auto":
+        provider = offer["provider"]
+        if provider not in pricing.LIVE_MONTHLY:
+            raise ValueError("Live monthly price unavailable")
+        if offer["currency"] != pricing.LIVE_MONTHLY[provider]:
+            raise ValueError("Live pricing currency mismatch")
+        try:
+            cost = await pricing.monthly_cost(provider, offer["form"], provider_credential(shop, provider))
+        except (*providers.ERRORS, InvalidToken, KeyError, TypeError):
+            cost = None
+        if cost is None:
+            raise ValueError("No price quote")
+    return pricing.apply_markup(offer, cost)
+
+
+def price_confirmation(offer):
+    return (f"✅ تعرفهٔ {offer['sku']} ثبت شد.\nقیمت پایه: {offer['base_price']} {offer['currency']}"
+            f"\nقیمت فروش با ۲۰٪ افزایش: {money(offer)}")
 
 
 def order_text(row):
@@ -418,7 +452,12 @@ async def callbacks(update, context):
         provider = parts[0]
         offers = [offer for offer in store.offers(db) if offer["provider"] == provider]
         if not offers or not store.enabled(db, provider) or not store.credential(db, provider):
-            await msg.reply_text("ظرفیت فعلاً تمام شده.", reply_markup=keyboard([[button("⬅️ دیتاسنترها", "buy")], MENU]))
+            reason = sale_setup_status(db, provider, len(offers))
+            text = f"فروش هنوز آماده نیست. {reason}." if user == admin else "ظرفیت فعلاً تمام شده."
+            rows = [[button("⬅️ دیتاسنترها", "buy")], MENU]
+            if user == admin:
+                rows.insert(0, [button("⚙️ مدیریت فروش", "admin"), button("💰 ثبت تعرفه", "newplan")])
+            await msg.reply_text(text, reply_markup=keyboard(rows))
             return
         state = context.user_data["catalog"] = {}
         await shop_picker(msg, state, offers, "city")
@@ -492,9 +531,9 @@ async def callbacks(update, context):
             text = "متن راهنمای پرداختی که مشتری می‌بیند را بفرست."
         else:
             context.user_data["setup_input"] = ("plan", None)
-            text = 'تعرفه را به صورت JSON بفرست. نمونه:\n' + json.dumps({
+            text = 'تعرفه را با قیمت پایه به‌صورت JSON بفرست. برای قیمت ماهانهٔ API از auto استفاده کن. نمونه:\n' + json.dumps({
                 "sku": "hel-small-u24", "provider": "hetzner", "city": "Helsinki", "label": "2 vCPU / 4 GB",
-                "os": "Ubuntu 24.04", "price": "10.00", "currency": "USD",
+                "os": "Ubuntu 24.04", "base_price": "auto", "currency": "EUR",
                 "form": {"location": "hel1", "server_type": "cx23", "image": "ubuntu-24.04"},
             })
         await msg.reply_text(text, reply_markup=keyboard([[button("⬅️ تنظیمات فروشگاه", "setup")]]))
@@ -509,9 +548,9 @@ async def callbacks(update, context):
                     INSERT INTO capacity VALUES (?,1)
                     ON CONFLICT(provider) DO UPDATE SET enabled=1-enabled
                 """, (parts[0],))
-        rows = [[button(f"{'🟢' if store.enabled(db, key) else '⚪'} {name}"
-                        f"{'' if store.credential(db, key) else ' · بدون اتصال'}", f"toggle:{key}")]
-                for key, name in providers.NAMES.items()]
+        offers = store.offers(db)
+        rows = [[button(f"{name} · {sale_setup_status(db, key, sum(offer['provider'] == key for offer in offers))}",
+                        f"toggle:{key}")] for key, name in providers.NAMES.items()]
         await msg.reply_text("مدیریت ظرفیت دیتاسنترها\nتعرفه‌ها: /plans", reply_markup=keyboard(
             rows + [[button("⚙️ تنظیمات فروشگاه", "setup"), button("📋 سفارش‌های فعال", "queue:0")],
                     [button("👥 کاربران", "users:0"), button("🔄 آپدیت ربات", "updatebot")], MENU],
@@ -612,7 +651,7 @@ async def setup_input(update, context, draft):
             await message.reply_text("اتصال تأیید نشد. مقدار کلید و مجوز خواندن را بررسی کن.")
             return
         store.save_credential(db, cipher, provider, credential)
-        text = f"✅ اتصال {providers.NAMES[provider]} تأیید و کلید رمزگذاری شد."
+        text = f"✅ اتصال {providers.NAMES[provider]} تأیید و کلید رمزگذاری شد. برای فروش، تعرفه ثبت کن و ظرفیت را روشن کن."
     elif kind == "payment":
         if not 1 <= len(value) <= 1500:
             await message.reply_text("متن پرداخت باید ۱ تا ۱۵۰۰ کاراکتر باشد.")
@@ -621,12 +660,12 @@ async def setup_input(update, context, draft):
         text = "✅ متن راهنمای پرداخت ذخیره شد."
     else:
         try:
-            offer = validate_offer(json.loads(value))
+            offer = await prepare_offer(shop, json.loads(value))
         except (ValueError, KeyError, TypeError, ArithmeticError):
-            await message.reply_text("قالب تعرفه معتبر نیست. نمونهٔ JSON را بررسی کن.")
+            await message.reply_text("تعرفه یا قیمت معتبر نیست. ارز، قیمت پایه و اتصال API را بررسی کن.")
             return
         store.save_offer(db, offer)
-        text = f"✅ تعرفهٔ {offer['sku']} با قیمت {money(offer)} ثبت شد."
+        text = price_confirmation(offer)
     context.user_data.pop("setup_input", None)
     await message.reply_text(text, reply_markup=keyboard([[button("⬅️ تنظیمات فروشگاه", "setup")]]))
 
@@ -672,9 +711,23 @@ async def admin_text(update, context):
     if command == "/update":
         await updater.update(update.message, context, db)
         return
+    if command == "/cost":
+        parts = value.split()
+        row = db.execute("SELECT data FROM offers WHERE sku=? AND enabled=1", (parts[0],)).fetchone() if len(parts) == 2 else None
+        if not row:
+            await update.message.reply_text("نمونه: /cost SKU 10.00 یا /cost SKU auto")
+            return
+        try:
+            offer = await prepare_offer(settings(context), {**json.loads(row[0]), "base_price": parts[1]})
+        except (ValueError, KeyError, TypeError, ArithmeticError):
+            await update.message.reply_text("قیمت تأیید نشد. قیمت پایه را دستی بفرست یا ارز و اتصال API را بررسی کن.")
+            return
+        store.save_offer(db, offer)
+        await update.message.reply_text(price_confirmation(offer))
+        return
     if command == "/plans":
         rows = store.offers(db)
-        lines = [f"{offer['sku']} · {providers.NAMES[offer['provider']]} · {money(offer)}" for offer in rows]
+        lines = [f"{offer['sku']} · {providers.NAMES[offer['provider']]} · {money(offer)}" + (" · قیمت قدیمی، قابل اصلاح با /cost" if "base_price" not in offer else "") for offer in rows]
         for offset in range(0, len(lines) or 1, 25):
             await update.message.reply_text("\n".join(lines[offset:offset+25]) or "تعرفه‌ای ثبت نشده. نمونهٔ /plan در README است.")
         return
@@ -696,12 +749,12 @@ async def admin_text(update, context):
         await update.message.reply_text("بررسی سرور موجود شروع شد." if changed else "سفارش قابل بازیابی نیست.")
         return
     try:
-        offer = validate_offer(json.loads(value))
+        offer = await prepare_offer(settings(context), json.loads(value))
     except (ValueError, KeyError, TypeError, ArithmeticError):
         await update.message.reply_text("قالب تعرفه معتبر نیست. نمونهٔ /plan و فیلدهای ارائه‌دهنده را در README بررسی کن.")
         return
     store.save_offer(db, offer)
-    await update.message.reply_text(f"✅ تعرفهٔ {offer['sku']} با قیمت {money(offer)} ثبت شد.")
+    await update.message.reply_text(price_confirmation(offer))
 
 
 def validate_offer(offer):
@@ -710,10 +763,8 @@ def validate_offer(offer):
         raise ValueError("Invalid text fields")
     if not re.fullmatch(r"[a-zA-Z0-9_-]{1,25}", offer["sku"]) or not re.fullmatch(r"[A-Z]{3}", offer["currency"]):
         raise ValueError("Invalid SKU or currency")
-    amount = Decimal(str(offer["price"]))
-    if not amount.is_finite() or not 0 < amount <= 1_000_000_000_000 or amount != amount.quantize(Decimal("0.01")):
-        raise ValueError("Invalid price")
-    offer["price"] = str(amount)
+    if "base_price" not in offer:
+        raise ValueError("Missing base price")
     provider = offer["provider"]
     required = {
         "aws": ("image", "type", "subnet", "group"), "kamatera": ("datacenter", "disk_src_0", "cpu", "ram", "disk_size_0"),
@@ -764,7 +815,7 @@ def main():
         "db": db, "cipher": cipher, "tag": tag, "admin": int(os.environ["CLOUDDOCK_ADMIN_ID"]),
     }
     app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler(("plan", "plans", "unplan", "attach", "update"), admin_text))
+    app.add_handler(CommandHandler(("plan", "plans", "unplan", "cost", "attach", "update"), admin_text))
     app.add_handler(CallbackQueryHandler(callbacks, pattern=(
         r"^(?:home|buy|admin|setup|paytext|newplan|wallet|profile|support|finduser|updatebot|(?:provider|toggle|apikey):[a-z]+|(?:order|receipt|login|inspect|approve|reject|customer|messageuser|credit|debit|walletpay):[0-9]{1,18}"
         r"|walletpayok:[0-9]{1,18}:[a-f0-9]{16}|customerconfirm:[a-f0-9]{16}|(?:orders|servers|queue|users):[0-9]{1,9}|(?:pick|pickpage|checkout):[a-f0-9]{8,16}:[0-9]{1,9}"
