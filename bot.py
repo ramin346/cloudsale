@@ -62,6 +62,8 @@ def provider_credential(shop, provider):
 
 
 def money(offer):
+    if offer.get("period") == "hourly" and "hours" not in offer:
+        return f"{Decimal(offer['price']).normalize():f} {offer['currency']}/ساعت"
     return f"{Decimal(offer['price']):,.2f} {offer['currency']}"
 
 
@@ -85,7 +87,8 @@ async def prepare_offer(shop, offer):
         if offer["currency"] != pricing.LIVE_MONTHLY[provider]:
             raise ValueError("Live pricing currency mismatch")
         try:
-            cost = await pricing.monthly_cost(provider, offer["form"], provider_credential(shop, provider))
+            cost = await pricing.monthly_cost(provider, offer["form"], provider_credential(shop, provider),
+                                              offer.get("period", "monthly"))
         except (*providers.ERRORS, InvalidToken, KeyError, TypeError):
             cost = None
         if cost is None:
@@ -100,9 +103,10 @@ def price_confirmation(offer):
 
 def order_text(row):
     offer = json.loads(row["offer"])
+    duration = f"\nمدت خرید: {offer['hours']} ساعت" if offer.get("hours") else ""
     return (f"سفارش #{row['id']} · {offer['label']}\n"
             f"{providers.NAMES[offer['provider']]} · {offer['city']} · {offer['os']}\n"
-            f"مبلغ: {money(offer)}\nوضعیت: {STATUSES[row['status']]}")
+            f"مبلغ: {money(offer)}{duration}\nوضعیت: {STATUSES[row['status']]}")
 
 
 async def home(message, admin):
@@ -221,6 +225,26 @@ async def order_worker(context):
         with db:
             db.execute("UPDATE orders SET notified=?, next_at=? WHERE id=? AND status=?",
                        (int(delivered), now + 60, row["id"], row["status"]))
+
+            if delivered and row["status"] == "ready":
+                hours = json.loads(row["offer"]).get("hours")
+                if hours:
+                    db.execute("INSERT OR IGNORE INTO hourly_terms(order_id, expires_at) VALUES (?, ?)",
+                               (row["id"], int(time.time()) + hours * 3600))
+    for term in db.execute("""
+        SELECT h.order_id, o.customer, o.server_id FROM hourly_terms h JOIN orders o ON o.id=h.order_id
+        WHERE h.notified=0 AND h.expires_at<=? AND h.retry_at<=? ORDER BY h.expires_at LIMIT 8
+    """, (now, now)).fetchall():
+        sent = await best_effort(
+            context.bot, shop["admin"],
+            f"⏰ مدت سفارش ساعتی #{term['order_id']} تمام شد. مشتری: {term['customer']} · سرور: {term['server_id']}",
+        )
+        with db:
+            db.execute("UPDATE hourly_terms SET notified=?, retry_at=? WHERE order_id=?",
+                       (int(sent), now + 60, term["order_id"]))
+        if sent:
+            await best_effort(context.bot, term["customer"],
+                              f"⏰ مدت سفارش #{term['order_id']} تمام شد. برای تمدید به پشتیبانی پیام بده.")
 
 
 async def listing(message, db, view, page, customer):
@@ -434,7 +458,7 @@ async def tariff_picker(message, state, step, choices, page=0):
     if pages:
         rows.append(pages)
     prompt = {"provider": "دیتاسنتر را انتخاب کن.", "backend": "ارائه‌دهندهٔ NoctHost را انتخاب کن.",
-              "city": "موقعیت را انتخاب کن.", "plan": "پلن را انتخاب کن.", "image": "سیستم‌عامل را انتخاب کن."}[step]
+              "city": "موقعیت را انتخاب کن.", "plan": "پلن را انتخاب کن.", "period": "تعرفهٔ ماهانه یا ساعتی را انتخاب کن."}[step]
     await message.reply_text(prompt if choices else "گزینهٔ قابل ثبت پیدا نشد.",
                              reply_markup=keyboard(rows + [[button("↩️ شروع دوباره", "newplan"), button("⬅️ تنظیمات", "setup")]]))
 
@@ -444,7 +468,7 @@ async def tariff_preview(message, state, base):
     nonce = secrets.token_hex(8)
     state.update(step="confirm", offer=offer, nonce=nonce)
     await message.reply_text(
-        f"{providers.NAMES[offer['provider']]} · {offer['city']}\n{offer['label']} · {offer['os']}\n"
+        f"{providers.NAMES[offer['provider']]} · {offer['city']}\n{offer['label']}\nسیستم‌عامل را مشتری موقع خرید انتخاب می‌کند.\n"
         f"قیمت پایه: {offer['base_price']} {offer['currency']}\nقیمت فروش با ۲۰٪ افزایش: {money(offer)}",
         reply_markup=keyboard([[button("✅ ثبت و فعال‌سازی فروش", f"tf:{nonce}:save:0")],
                                [button("↩️ شروع دوباره", "newplan"), button("انصراف", "setup")]]),
@@ -488,7 +512,7 @@ async def tariff_button(update, context):
         await message.reply_text(price_confirmation(offer) + "\nفروش این دیتاسنتر فعال شد.",
                                  reply_markup=keyboard([[button("ثبت تعرفهٔ دیگر", "newplan"), button("مدیریت فروش", "admin")]]))
         return
-    if step not in {"provider", "backend", "city", "plan", "image"}:
+    if step not in {"provider", "backend", "city", "plan", "period"}:
         return
     choices = state["choices"]
     if action == "page":
@@ -527,22 +551,32 @@ async def tariff_button(update, context):
             await tariff_picker(message, state, "plan", plans)
         elif step == "plan":
             state.update(plan=value, plan_label=label)
-            await tariff_picker(message, state, "image", await tariff_catalog.images(provider, token, value))
+            state["images"] = await tariff_catalog.images(provider, token, value)
+            if not state["images"]:
+                await message.reply_text("سیستم‌عامل لینوکسی سازگار پیدا نشد.")
+                return
+            await tariff_picker(message, state, "period", [("monthly", "ماهانه"), ("hourly", "ساعتی")])
         else:
-            form = tariff_catalog.form_for(provider, state["region"], state["plan"], value)
-            identity = hashlib.sha256(json.dumps([provider, form], sort_keys=True).encode()).hexdigest()[:14]
+            options = [{"os": str(name)[:64], "form": tariff_catalog.form_for(provider, state["region"], state["plan"], image)}
+                       for image, name in state["images"]]
+            default = options[0]
+            form = default["form"]
+            image_fields = {"image", "os_id", "osId"}
+            identity = hashlib.sha256(json.dumps(
+                [provider, value, {key: item for key, item in form.items() if key not in image_fields}], sort_keys=True,
+            ).encode()).hexdigest()[:14]
             state["offer"] = {"sku": f"{provider}-{identity}", "provider": provider, "city": state["city"][:64],
-                              "label": state["plan_label"][:64], "os": str(label)[:64],
-                              "currency": pricing.LIVE_MONTHLY[provider], "form": form}
+                              "label": state["plan_label"][:64], **default, "period": value, "images": options,
+                              "currency": pricing.LIVE_MONTHLY[provider]}
             try:
-                base = (await pricing.monthly_cost(provider, form, token) if provider == "nocthost"
-                        else tariff_catalog.selected_monthly_cost(provider, state["plan"], state["region"]))
+                base = (await pricing.monthly_cost(provider, form, token, value) if provider == "nocthost"
+                        else tariff_catalog.selected_monthly_cost(provider, state["plan"], state["region"], value))
                 if base is None:
                     raise ValueError("Price unavailable")
                 await tariff_preview(message, state, base)
             except (*providers.ERRORS, ArithmeticError, ValueError, KeyError, TypeError):
                 state.update(step="manual", nonce=None)
-                await message.reply_text("قیمت پایهٔ این ترکیب از API دریافت نشد. ارز و مبلغ را بفرست، مثلاً USD 10.00.",
+                await message.reply_text("قیمت پایه از API دریافت نشد. ارز و نرخ پایهٔ بازهٔ انتخابی را بفرست، مثلاً USD 0.025 برای نرخ ساعتی.",
                                          reply_markup=keyboard([[button("انصراف", "setup")]]))
     except (*providers.ERRORS, InvalidToken, KeyError, TypeError, ValueError):
         await message.reply_text("گزینه‌های دیتاسنتر دریافت نشد. اتصال API را بررسی کن و دوباره وارد شو.",
@@ -611,26 +645,46 @@ async def callbacks(update, context):
         label = state["labels"][index]
         offers = [offer for offer in state["offers"] if offer[field] == label]
         if step != "os":
+            if step == "plan":
+                offers = [{**offer, **image, "_source": offer}
+                          for offer in offers for image in offer.get("images", [])] + [
+                              offer for offer in offers if not offer.get("images")]
             await shop_picker(msg, state, offers, "plan" if step == "city" else "os")
             return
         nonce = secrets.token_hex(8)
         state.update(nonce=nonce, quotes=offers)
         await msg.reply_text("تعرفه را انتخاب و ثبت سفارش را تأیید کن.", reply_markup=keyboard([
-            *[[button(f"ثبت {offer['sku']} · {money(offer)}", f"checkout:{nonce}:{idx}")]
+            *[[button(f"{'ساعتی' if offer.get('period') == 'hourly' else 'ماهانه'} · {money(offer)} · {offer['sku']}", f"checkout:{nonce}:{idx}")]
               for idx, offer in enumerate(offers[:8])], MENU,
         ]))
-    elif action == "checkout":
+    elif action in {"checkout", "buyhours"}:
         state = context.user_data.get("catalog", {})
         nonce, index = parts[0], int(parts[1])
         quotes = state.get("quotes", [])
         if nonce != state.get("nonce") or index >= len(quotes):
             await msg.reply_text("پیشنهاد منقضی شده. دوباره از منوی خرید وارد شو.")
             return
-        offer = quotes[index]
-        if (not store.enabled(db, offer["provider"]) or not store.credential(db, offer["provider"])
-                or offer not in store.offers(db)):
+        selected = quotes[index]
+        source = selected.get("_source", selected)
+        provider = source["provider"]
+        if (not store.enabled(db, provider) or not store.credential(db, provider) or source not in store.offers(db)):
             await msg.reply_text("ظرفیت یا تعرفه تغییر کرده. دوباره از منوی خرید وارد شو.")
             return
+        offer = {key: value for key, value in selected.items() if key not in {"_source", "images"}}
+        if action == "checkout" and offer.get("period") == "hourly":
+            nonce = state["nonce"] = secrets.token_hex(8)
+            state["hourly_index"] = index
+            await msg.reply_text(
+                f"نرخ: {money(offer)}\nمدت پیش‌پرداخت را انتخاب کن. تمدید یا جمع‌آوری سرویس با پشتیبانی انجام می‌شود.",
+                reply_markup=keyboard([[button(f"{hours} ساعت · {money(pricing.order_price(offer, hours))}",
+                                               f"buyhours:{nonce}:{index}:{hours}")]
+                                       for hours in (6, 12, 24, 48, 72, 168)] + [MENU]),
+            )
+            return
+        if action == "buyhours":
+            if state.get("hourly_index") != index or offer.get("period") != "hourly":
+                return
+            offer = pricing.order_price(offer, int(parts[2]))
         state.pop("nonce")
         with db:
             cursor = db.execute("INSERT INTO orders(customer,offer) VALUES (?,?)",
@@ -900,6 +954,8 @@ def validate_offer(offer):
         raise ValueError("Invalid text fields")
     if not re.fullmatch(r"[a-zA-Z0-9_-]{1,25}", offer["sku"]) or not re.fullmatch(r"[A-Z]{3}", offer["currency"]):
         raise ValueError("Invalid SKU or currency")
+    if offer.get("period", "monthly") not in {"monthly", "hourly"}:
+        raise ValueError("Invalid billing period")
     if "base_price" not in offer:
         raise ValueError("Missing base price")
     provider = offer["provider"]
@@ -956,7 +1012,7 @@ def main():
     app.add_handler(CallbackQueryHandler(tariff_button, pattern=r"^(?:newplan|tf:[a-f0-9]{16}:(?:pick|page|save):[0-9]{1,8})$"))
     app.add_handler(CallbackQueryHandler(callbacks, pattern=(
         r"^(?:home|buy|admin|setup|paytext|wallet|profile|support|finduser|updatebot|(?:provider|toggle|apikey):[a-z]+|(?:order|receipt|login|inspect|approve|reject|customer|messageuser|credit|debit|walletpay):[0-9]{1,18}"
-        r"|walletpayok:[0-9]{1,18}:[a-f0-9]{16}|customerconfirm:[a-f0-9]{16}|(?:orders|servers|queue|users):[0-9]{1,9}|(?:pick|pickpage|checkout):[a-f0-9]{8,16}:[0-9]{1,9}"
+        r"|buyhours:[a-f0-9]{16}:[0-9]{1,9}:(?:6|12|24|48|72|168)|walletpayok:[0-9]{1,18}:[a-f0-9]{16}|customerconfirm:[a-f0-9]{16}|(?:orders|servers|queue|users):[0-9]{1,9}|(?:pick|pickpage|checkout):[a-f0-9]{8,16}:[0-9]{1,9}"
         r"|power:[0-9]{1,18}:(?:start|stop|reboot)|runpower:[0-9]{1,18}:(?:start|stop|reboot):[a-f0-9]{16})$"
     )))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, receipt))

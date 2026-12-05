@@ -64,10 +64,15 @@ async def catalog(path, key, token=None):
         params = {**params, "cursor": cursor}
 
 
-def monthly_price(plan, region):
+def price(plan, region, period):
     local = (plan.get("location_cost") or {}).get(region) or {}
-    value = local.get("monthly_cost", plan.get("monthly_cost"))
+    key = "hourly_cost" if period == "hourly" else "monthly_cost"
+    value = local.get(key, plan.get(key))
     return value if type(value) in (int, float) and value >= 0 else None
+
+
+def monthly_price(plan, region):
+    return price(plan, region, "monthly")
 
 
 async def region_options(region):

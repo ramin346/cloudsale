@@ -55,11 +55,11 @@ def form_for(provider, region, plan, image):
 
 
 
-def selected_monthly_cost(provider, plan, region):
+def selected_monthly_cost(provider, plan, region, period="monthly"):
     if provider == "hetzner":
         quote = hetzner.regional_price(plan, region)
-        return quote[1] if quote else None
+        return quote[0 if period == "hourly" else 1] if quote else None
     if provider == "linode":
         quote = linode.price(plan, region)
-        return quote["monthly"] if quote else None
-    return vultr.monthly_price(plan, region)
+        return quote[period] if quote else None
+    return vultr.price(plan, region, period)

@@ -35,6 +35,10 @@ CREATE TABLE IF NOT EXISTS orders (
     login BLOB, next_at INTEGER NOT NULL DEFAULT 0, deadline INTEGER NOT NULL DEFAULT 0,
     notified INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS hourly_terms (
+    order_id INTEGER PRIMARY KEY, expires_at INTEGER NOT NULL,
+    notified INTEGER NOT NULL DEFAULT 0, retry_at INTEGER NOT NULL DEFAULT 0
+);
 CREATE INDEX IF NOT EXISTS customer_orders ON orders(customer, id);
 CREATE INDEX IF NOT EXISTS order_work ON orders(status, next_at);
 CREATE TABLE IF NOT EXISTS update_message (
